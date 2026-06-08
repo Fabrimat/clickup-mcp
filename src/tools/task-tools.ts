@@ -86,8 +86,8 @@ async function fetchTaskTimeEntries(taskId: string): Promise<any[]> {
       params.append('assignee', teamMembers.join(','));
     }
 
-    const response = await fetch(`https://api.clickup.com/api/v2/team/${CONFIG.teamId}/time_entries?${params}`, {
-      headers: { Authorization: CONFIG.apiKey },
+    const response = await fetch(`https://api.clickup.com/api/v2/team/${CONFIG.teamId!}/time_entries?${params}`, {
+      headers: { Authorization: CONFIG.apiKey! },
     });
 
     if (!response.ok) {
@@ -106,7 +106,7 @@ async function fetchTaskTimeEntries(taskId: string): Promise<any[]> {
 async function loadTaskContent(taskId: string): Promise<(ContentBlock | ImageMetadataBlock)[]> {
   const response = await fetch(
     `https://api.clickup.com/api/v2/task/${taskId}?include_markdown_description=true&include_subtasks=true`,
-    { headers: { Authorization: CONFIG.apiKey } }
+    { headers: { Authorization: CONFIG.apiKey! } }
   );
   const task = await response.json();
 
@@ -129,7 +129,7 @@ async function loadTaskContent(taskId: string): Promise<(ContentBlock | ImageMet
 async function loadTaskComments(id: string): Promise<DatedContentEvent[]> {
   const response = await fetch(
     `https://api.clickup.com/api/v2/task/${id}/comment?start_date=0`, // Ensure all comments are fetched
-    { headers: { Authorization: CONFIG.apiKey } }
+    { headers: { Authorization: CONFIG.apiKey! } }
   );
   if (!response.ok) {
     console.error(`Error fetching comments for task ${id}: ${response.status} ${response.statusText}`);
@@ -161,7 +161,7 @@ async function loadTaskComments(id: string): Promise<DatedContentEvent[]> {
 async function loadTimeInStatusHistory(taskId: string): Promise<DatedContentEvent[]> {
   const url = `https://api.clickup.com/api/v2/task/${taskId}/time_in_status`;
   try {
-    const response = await fetch(url, { headers: { Authorization: CONFIG.apiKey } });
+    const response = await fetch(url, { headers: { Authorization: CONFIG.apiKey! } });
     if (!response.ok) {
       console.error(`Error fetching time in status for task ${taskId}: ${response.status} ${response.statusText}`);
       return [];

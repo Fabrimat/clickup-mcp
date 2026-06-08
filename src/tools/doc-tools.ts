@@ -77,11 +77,11 @@ export function registerDocumentToolsRead(server: McpServer) {
       try {
         // First get the document details and page structure
         const [docResponse, pagesResponse] = await Promise.all([
-          fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}`, {
-            headers: { Authorization: CONFIG.apiKey },
+          fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId!}/docs/${doc_id}`, {
+            headers: { Authorization: CONFIG.apiKey! },
           }),
-          fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}/pageListing`, {
-            headers: { Authorization: CONFIG.apiKey },
+          fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId!}/docs/${doc_id}/pageListing`, {
+            headers: { Authorization: CONFIG.apiKey! },
           })
         ]);
 
@@ -141,8 +141,8 @@ export function registerDocumentToolsRead(server: McpServer) {
         }
 
         // Get the specific page content
-        const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}/pages/${targetPage.id}`, {
-          headers: { Authorization: CONFIG.apiKey },
+        const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId!}/docs/${doc_id}/pages/${targetPage.id}`, {
+          headers: { Authorization: CONFIG.apiKey! },
         });
 
         if (!pageResponse.ok) {
@@ -264,10 +264,10 @@ export function registerDocumentToolsWrite(server: McpServer) {
           };
         }
 
-        const response = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}/pages/${page_id}`, {
+        const response = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId!}/docs/${doc_id}/pages/${page_id}`, {
           method: 'PUT',
           headers: {
-            Authorization: CONFIG.apiKey,
+            Authorization: CONFIG.apiKey!,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(requestBody),
@@ -394,10 +394,10 @@ export function registerDocumentToolsWrite(server: McpServer) {
             }
           };
 
-          const docResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs`, {
+          const docResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId!}/docs`, {
             method: 'POST',
             headers: {
-              Authorization: CONFIG.apiKey,
+              Authorization: CONFIG.apiKey!,
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(docRequestBody),
@@ -417,10 +417,10 @@ export function registerDocumentToolsWrite(server: McpServer) {
             content: content || '',
           };
 
-          const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${newDocId}/pages`, {
+          const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId!}/docs/${newDocId}/pages`, {
             method: 'POST',
             headers: {
-              Authorization: CONFIG.apiKey,
+              Authorization: CONFIG.apiKey!,
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(pageRequestBody),
@@ -453,10 +453,10 @@ export function registerDocumentToolsWrite(server: McpServer) {
             pageRequestBody.parent_page_id = parent_page_id;
           }
 
-          const response = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}/pages`, {
+          const response = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId!}/docs/${doc_id}/pages`, {
             method: 'POST',
             headers: {
-              Authorization: CONFIG.apiKey,
+              Authorization: CONFIG.apiKey!,
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(pageRequestBody),

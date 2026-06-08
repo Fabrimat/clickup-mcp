@@ -111,8 +111,8 @@ export function registerTimeToolsRead(server: McpServer) {
           }
         }
 
-        const response = await fetch(`https://api.clickup.com/api/v2/team/${CONFIG.teamId}/time_entries?${params}`, {
-          headers: { Authorization: CONFIG.apiKey },
+        const response = await fetch(`https://api.clickup.com/api/v2/team/${CONFIG.teamId!}/time_entries?${params}`, {
+          headers: { Authorization: CONFIG.apiKey! },
         });
 
         if (!response.ok) {
@@ -355,10 +355,10 @@ export function registerTimeToolsWrite(server: McpServer) {
           ...(description && { description })
         };
 
-        const response = await fetch(`https://api.clickup.com/api/v2/team/${CONFIG.teamId}/time_entries`, {
+        const response = await fetch(`https://api.clickup.com/api/v2/team/${CONFIG.teamId!}/time_entries`, {
           method: 'POST',
           headers: { 
-            Authorization: CONFIG.apiKey,
+            Authorization: CONFIG.apiKey!,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify(requestBody)

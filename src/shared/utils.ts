@@ -28,7 +28,7 @@ export async function getCurrentUser() {
   // Create the fetch promise
   const fetchPromise = (async () => {
     const userResponse = await fetch("https://api.clickup.com/api/v2/user", {
-      headers: { Authorization: CONFIG.apiKey },
+      headers: { Authorization: CONFIG.apiKey! },
     });
 
     if (!userResponse.ok) {
@@ -70,7 +70,7 @@ export function getSpaceDetails(spaceId: string): Promise<any> {
 
   const fetchPromise = fetch(
     `https://api.clickup.com/api/v2/space/${spaceId}`,
-    {headers: {Authorization: CONFIG.apiKey}})
+    {headers: {Authorization: CONFIG.apiKey!}})
     .then(res => {
       if (!res.ok) {
         throw new Error(`Error fetching space ${spaceId}: ${res.status}`);
@@ -156,9 +156,9 @@ async function fetchTasks(
   // Fetch multiple pages in parallel
   const maxPages = space_ids?.length || list_ids?.length || assignees?.length ? 10 : 30; // Fewer pages for filtered searches
   const taskListsPromises = [...Array(maxPages)].map(async (_, i) => {
-    const url = `https://api.clickup.com/api/v2/team/${CONFIG.teamId}/task?${queryString}&page=${i}`;
+    const url = `https://api.clickup.com/api/v2/team/${CONFIG.teamId!}/task?${queryString}&page=${i}`;
     try {
-      const res = await fetch(url, {headers: {Authorization: CONFIG.apiKey}});
+      const res = await fetch(url, {headers: {Authorization: CONFIG.apiKey!}});
       return await res.json();
     } catch (e) {
       console.error(`Error fetching page ${i}:`, e);
@@ -205,21 +205,21 @@ export function generateTaskUrl(taskId: string): string {
  * Generate a ClickUp list URL from a list ID
  */
 export function generateListUrl(listId: string): string {
-  return `https://app.clickup.com/${CONFIG.teamId}/v/li/${listId}`;
+  return `https://app.clickup.com/${CONFIG.teamId!}/v/li/${listId}`;
 }
 
 /**
  * Generate a ClickUp space URL from a space ID
  */
 export function generateSpaceUrl(spaceId: string): string {
-  return `https://app.clickup.com/${CONFIG.teamId}/v/s/${spaceId}`;
+  return `https://app.clickup.com/${CONFIG.teamId!}/v/s/${spaceId}`;
 }
 
 /**
  * Generate a ClickUp folder URL from a folder ID
  */
 export function generateFolderUrl(folderId: string): string {
-  return `https://app.clickup.com/${CONFIG.teamId}/v/f/${folderId}`;
+  return `https://app.clickup.com/${CONFIG.teamId!}/v/f/${folderId}`;
 }
 
 /**
@@ -227,9 +227,9 @@ export function generateFolderUrl(folderId: string): string {
  */
 export function generateDocumentUrl(docId: string, pageId?: string): string {
   if (pageId) {
-    return `https://app.clickup.com/${CONFIG.teamId}/v/dc/${docId}/${pageId}`;
+    return `https://app.clickup.com/${CONFIG.teamId!}/v/dc/${docId}/${pageId}`;
   }
-  return `https://app.clickup.com/${CONFIG.teamId}/v/dc/${docId}`;
+  return `https://app.clickup.com/${CONFIG.teamId!}/v/dc/${docId}`;
 }
 
 /**
@@ -330,9 +330,9 @@ export async function getSpaceSearchIndex(): Promise<Fuse<any> | null> {
   // Create the fetch promise
   const fetchPromise = (async (): Promise<Fuse<any> | null> => {
     try {
-      const url = `https://api.clickup.com/api/v2/team/${CONFIG.teamId}/space`;
+      const url = `https://api.clickup.com/api/v2/team/${CONFIG.teamId!}/space`;
       const response = await fetch(url, {
-        headers: { Authorization: CONFIG.apiKey },
+        headers: { Authorization: CONFIG.apiKey! },
       });
 
       if (!response.ok) {
@@ -390,7 +390,7 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
     try {
       const [folders, lists, documents] = await Promise.all([
         fetch(`https://api.clickup.com/api/v2/space/${spaceId}/folder`, {
-          headers: {Authorization: CONFIG.apiKey},
+          headers: {Authorization: CONFIG.apiKey!},
         })
           .then(response => response.json())
           .then(json => json.folders || [])
@@ -399,7 +399,7 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
             return []
           }),
         fetch(`https://api.clickup.com/api/v2/space/${spaceId}/list`, {
-          headers: {Authorization: CONFIG.apiKey},
+          headers: {Authorization: CONFIG.apiKey!},
         })
           .then(response => response.json())
           .then(json => json.lists || [])
@@ -407,8 +407,8 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
             console.error(e);
             return []
           }),
-        fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs?parent_id=${spaceId}`, {
-          headers: {Authorization: CONFIG.apiKey},
+        fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId!}/docs?parent_id=${spaceId}`, {
+          headers: {Authorization: CONFIG.apiKey!},
         })
           .then(response => response.json())
           .then(json => json.docs || [])
@@ -423,7 +423,7 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
         try {
           const folderListResponse = await fetch(
             `https://api.clickup.com/api/v2/folder/${folder.id}/list`,
-            { headers: { Authorization: CONFIG.apiKey } }
+            { headers: { Authorization: CONFIG.apiKey! } }
           );
           if (folderListResponse.ok) {
             const folderListData = await folderListResponse.json();
@@ -474,7 +474,7 @@ export async function getAllTeamMembers(): Promise<string[]> {
   const fetchPromise = (async (): Promise<string[]> => {
     try {
       const response = await fetch(`https://api.clickup.com/api/v2/team`, {
-        headers: { Authorization: CONFIG.apiKey },
+        headers: { Authorization: CONFIG.apiKey! },
       });
 
       if (!response.ok) {
@@ -488,9 +488,9 @@ export async function getAllTeamMembers(): Promise<string[]> {
       }
 
       // Find the team that matches our configured team ID and extract all user IDs
-      const currentTeam = data.teams.find((team: any) => team.id === CONFIG.teamId);
+      const currentTeam = data.teams.find((team: any) => team.id === CONFIG.teamId!);
       if (!currentTeam || !currentTeam.members || !Array.isArray(currentTeam.members)) {
-        console.error(`Team ${CONFIG.teamId} not found or has no members`);
+        console.error(`Team ${CONFIG.teamId!} not found or has no members`);
         return [];
       }
 
