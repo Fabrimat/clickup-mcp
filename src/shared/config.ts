@@ -143,3 +143,4 @@ export function loadWorkspaces(): WorkspaceRegistry {
 }
 
 export const registry = loadWorkspaces();
+export { workspaceParam } from "./clickup-client";

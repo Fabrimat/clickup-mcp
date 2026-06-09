@@ -2,8 +2,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { convertMarkdownToToolCallResult, convertClickUpTextItemsToToolCallResult } from "../clickup-text";
 import { ContentBlock, DatedContentEvent, ImageMetadataBlock } from "../shared/types";
-import { CONFIG } from "../shared/config";
-import { isTaskId, getSpaceDetails, getAllTeamMembers } from "../shared/utils";
+import { registry, workspaceParam } from "../shared/config";
+import { ClickUpClient } from "../shared/clickup-client";
+import { isTaskId } from "../shared/utils";
 import { downloadImages } from "../shared/image-processing";
 
 // Read-specific utility functions
@@ -27,16 +28,20 @@ export function registerTaskToolsRead(server: McpServer, userData: any) {
         .describe(
           `The 6-9 character ID of the task to get without a prefix like "#", "CU-" or "https://app.clickup.com/t/"`
         ),
+      ...workspaceParam(registry),
     },
     {
       readOnlyHint: true
     },
-    async ({ id }) => {
+    async (args) => {
+      const { id } = args;
+      const workspace = (args as any).workspace as string | undefined;
+      const client = registry.getClient(workspace);
       // 1. Load base task content, comment events, and status change events in parallel
       const [taskDetailContentBlocks, commentEvents, statusChangeEvents] = await Promise.all([
-        loadTaskContent(id), // Returns Promise<ContentBlock[]>
-        loadTaskComments(id), // Returns Promise<DatedContentEvent[]>
-        loadTimeInStatusHistory(id), // Returns Promise<DatedContentEvent[]>
+        loadTaskContent(id, client), // Returns Promise<ContentBlock[]>
+        loadTaskComments(id, client), // Returns Promise<DatedContentEvent[]>
+        loadTimeInStatusHistory(id, client), // Returns Promise<DatedContentEvent[]>
       ]);
 
       // 2. Combine comment and status change events
@@ -72,10 +77,10 @@ export function registerTaskToolsRead(server: McpServer, userData: any) {
 /**
  * Fetch time entries for a specific task (all time, not date-limited for detail view)
  */
-async function fetchTaskTimeEntries(taskId: string): Promise<any[]> {
+async function fetchTaskTimeEntries(taskId: string, client: ClickUpClient): Promise<any[]> {
   try {
     // Get all team members for assignee filter
-    const teamMembers = await getAllTeamMembers();
+    const teamMembers = await client.getAllTeamMembers();
     const params = new URLSearchParams({
       task_id: taskId,
       include_location_names: 'true',
@@ -86,8 +91,8 @@ async function fetchTaskTimeEntries(taskId: string): Promise<any[]> {
       params.append('assignee', teamMembers.join(','));
     }
 
-    const response = await fetch(`https://api.clickup.com/api/v2/team/${CONFIG.teamId}/time_entries?${params}`, {
-      headers: { Authorization: CONFIG.apiKey },
+    const response = await fetch(`https://api.clickup.com/api/v2/team/${client.teamId}/time_entries?${params}`, {
+      headers: client.authHeader,
     });
 
     if (!response.ok) {
@@ -103,18 +108,18 @@ async function fetchTaskTimeEntries(taskId: string): Promise<any[]> {
   }
 }
 
-async function loadTaskContent(taskId: string): Promise<(ContentBlock | ImageMetadataBlock)[]> {
+async function loadTaskContent(taskId: string, client: ClickUpClient): Promise<(ContentBlock | ImageMetadataBlock)[]> {
   const response = await fetch(
     `https://api.clickup.com/api/v2/task/${taskId}?include_markdown_description=true&include_subtasks=true`,
-    { headers: { Authorization: CONFIG.apiKey } }
+    { headers: client.authHeader }
   );
   const task = await response.json();
 
   const [taskMetadata, content] = await Promise.all([
     // Create the task metadata block using the helper functions
     (async () => {
-      const timeEntries = await fetchTaskTimeEntries(task.id);
-      return await generateTaskMetadata(task, timeEntries, true);
+      const timeEntries = await fetchTaskTimeEntries(task.id, client);
+      return await generateTaskMetadata(task, timeEntries, true, client);
     })(),
     // process markdown and download images
     convertMarkdownToToolCallResult(
@@ -126,10 +131,10 @@ async function loadTaskContent(taskId: string): Promise<(ContentBlock | ImageMet
   return [taskMetadata, ...content];
 }
 
-async function loadTaskComments(id: string): Promise<DatedContentEvent[]> {
+async function loadTaskComments(id: string, client: ClickUpClient): Promise<DatedContentEvent[]> {
   const response = await fetch(
     `https://api.clickup.com/api/v2/task/${id}/comment?start_date=0`, // Ensure all comments are fetched
-    { headers: { Authorization: CONFIG.apiKey } }
+    { headers: client.authHeader }
   );
   if (!response.ok) {
     console.error(`Error fetching comments for task ${id}: ${response.status} ${response.statusText}`);
@@ -158,10 +163,10 @@ async function loadTaskComments(id: string): Promise<DatedContentEvent[]> {
   return commentEvents;
 }
 
-async function loadTimeInStatusHistory(taskId: string): Promise<DatedContentEvent[]> {
+async function loadTimeInStatusHistory(taskId: string, client: ClickUpClient): Promise<DatedContentEvent[]> {
   const url = `https://api.clickup.com/api/v2/task/${taskId}/time_in_status`;
   try {
-    const response = await fetch(url, { headers: { Authorization: CONFIG.apiKey } });
+    const response = await fetch(url, { headers: client.authHeader });
     if (!response.ok) {
       console.error(`Error fetching time in status for task ${taskId}: ${response.status} ${response.statusText}`);
       return [];
@@ -277,13 +282,18 @@ function filterTaskTimeEntries(taskId: string, timeEntries: any[]): string | nul
 /**
  * Helper function to generate consistent task metadata
  */
-export async function generateTaskMetadata(task: any, timeEntries?: any[], isDetailView: boolean = false): Promise<ContentBlock> {
+export async function generateTaskMetadata(
+  task: any,
+  timeEntries?: any[],
+  isDetailView: boolean = false,
+  client: ClickUpClient = registry.getDefault()
+): Promise<ContentBlock> {
   let spaceName = task.space?.name || 'Unknown Space';
   let spaceIdForDisplay = task.space?.id || 'N/A';
 
   if (spaceName === 'Unknown Space' && task.space?.id) {
     try {
-      const spaceDetails = await getSpaceDetails(task.space.id);
+      const spaceDetails = await client.getSpaceDetails(task.space.id);
       if (spaceDetails && spaceDetails.name) {
         spaceName = spaceDetails.name;
       }
