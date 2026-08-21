@@ -176,6 +176,72 @@ env = { "CLICKUP_API_KEY" = "YOUR_KEY", "CLICKUP_TEAM_ID" = "YOUR_ID", "CLICKUP_
 
 > Note the `CLICKUP_MCP_MODE=read-minimal`. This is my usage recommendation, but feel free to use one of the other modes.
 
+### Installing this fork (multi-account support)
+
+The multi-account feature lives in this fork and is **not** part of the upstream npm package, so `npx @hauptsache.net/clickup-mcp@latest` won't include it. Run the fork straight from GitHub instead:
+
+```json
+{
+  "mcpServers": {
+    "clickup": {
+      "command": "npx",
+      "args": ["-y", "github:Fabrimat/clickup-mcp"],
+      "env": {
+        "CLICKUP_API_KEY": "your_api_key",
+        "CLICKUP_TEAM_ID": "your_team_id"
+      }
+    }
+  }
+}
+```
+
+The first run clones and builds the server (Node.js required), later runs start from the npx cache.
+
+### Option 4: Self-hosted on a VPS (one install for every PC)
+
+This is a **stdio** MCP server: the MCP client starts the process and talks to it over stdin/stdout, so there is no web service to host. You can either install it locally on each PC (options 1–3) or install it **once on a VPS** and have every PC start it over SSH — API keys and updates then live in a single place, and the PCs need neither Node.js nor any credentials.
+
+**On the VPS:**
+
+```bash
+git clone https://github.com/Fabrimat/clickup-mcp.git /opt/clickup-mcp
+cd /opt/clickup-mcp
+npm install && npm run build
+```
+
+Create `/opt/clickup-mcp/.env` with your credentials and lock it down (`chmod 600 .env`):
+
+```env
+CLICKUP_API_KEY=pk_account1_key
+CLICKUP_TEAM_ID=12345
+CLICKUP_ACCOUNT_NAME=Work Account
+CLICKUP_API_KEY_2=pk_account2_key
+CLICKUP_TEAM_ID_2=67890
+CLICKUP_ACCOUNT_NAME_2=Personal Account
+```
+
+**On each PC**, point the MCP client at SSH instead of npx (requires SSH key authentication — the client cannot type a password):
+
+```json
+{
+  "mcpServers": {
+    "clickup": {
+      "command": "ssh",
+      "args": [
+        "user@your-vps",
+        "cd /opt/clickup-mcp && node -r dotenv/config dist/index.js"
+      ]
+    }
+  }
+}
+```
+
+`-r dotenv/config` loads the `.env` on the VPS, so the client config carries no API keys at all.
+
+**Updating:** on the VPS run `git pull && npm install && npm run build` — every PC picks up the new version on its next session.
+
+> ⚠️ Don't expose the server over plain HTTP with a stdio-to-HTTP gateway unless you put real authentication in front of it: anyone who can reach the port could act on ClickUp with your API keys.
+
 ## MCP Modes & Available Tools
 
 The ClickUp MCP supports three operational modes to balance functionality, security, and performance:
@@ -256,7 +322,8 @@ The MCP supports managing multiple ClickUp accounts as separate workspaces. Each
     "clickup": {
       "command": "npx",
       "args": [
-        "@hauptsache.net/clickup-mcp@latest"
+        "-y",
+        "github:Fabrimat/clickup-mcp"
       ],
       "env": {
         "CLICKUP_API_KEY": "pk_account1_key",
