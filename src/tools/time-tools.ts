@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { CONFIG } from "../shared/config";
+import { ACCOUNTS, ClickUpAccount, cuFetch, getRoute } from "../shared/accounts";
 import { getAllTeamMembers } from "../shared/utils";
 
 /**
@@ -72,55 +72,107 @@ export function registerTimeToolsRead(server: McpServer) {
     },
     async ({ task_id, start_date, end_date, list_id, space_id, include_all_users }) => {
       try {
-        // Build query parameters
-        const params = new URLSearchParams();
+        const showWorkspace = ACCOUNTS.length > 1;
+
+        // Query params shared by every account's request (assignee, which is
+        // per-workspace, is added separately per account below).
+        const baseParams = () => {
+          const params = new URLSearchParams();
+          if (task_id) {
+            params.append('task_id', task_id);
+          }
+          if (start_date) {
+            params.append('start_date', isoToTimestamp(start_date).toString());
+          }
+          if (end_date) {
+            params.append('end_date', isoToTimestamp(end_date).toString());
+          }
+          if (list_id) {
+            params.append('list_id', list_id);
+          } else if (space_id) {
+            params.append('space_id', space_id);
+          }
+          params.append('include_location_names', 'true');
+          return params;
+        };
+
+        // Fetches time entries for one account, resolving that account's own "all team
+        // members" filter and tagging every entry with its owning workspace.
+        const fetchForAccount = async (account: ClickUpAccount): Promise<any[]> => {
+          const params = baseParams();
+
+          // Handle include_all_users by fetching all team members and adding them as assignees filter
+          // Note: This only works for Workspace Owners/Admins
+          if (include_all_users) {
+            try {
+              const teamMembers = await getAllTeamMembers(account);
+              if (teamMembers.length > 0) {
+                params.append('assignee', teamMembers.join(','));
+              }
+            } catch (error) {
+              console.error('Warning: Could not fetch all team members. This feature requires Workspace Owner/Admin permissions.');
+              // Continue without all users - will only show current user's entries
+            }
+          }
+
+          const response = await fetch(`https://api.clickup.com/api/v2/team/${account.teamId}/time_entries?${params}`, {
+            headers: { Authorization: account.apiKey },
+          });
+
+          if (!response.ok) {
+            console.error(`Error fetching time entries for workspace ${account.name} (team_id: ${account.teamId}): ${response.status} ${response.statusText}`);
+            return [];
+          }
+
+          const data = await response.json();
+          const entries: any[] = Array.isArray(data.data) ? data.data : [];
+          entries.forEach((entry) => { entry._workspace = { teamId: account.teamId, name: account.name }; });
+          return entries;
+        };
+
+        let allEntries: any[];
 
         if (task_id) {
-          params.append('task_id', task_id);
-        }
-
-        if (start_date) {
-          params.append('start_date', isoToTimestamp(start_date).toString());
-        }
-
-        if (end_date) {
-          params.append('end_date', isoToTimestamp(end_date).toString());
-        }
-
-        // Add single list_id or space_id filter (not both)
-        if (list_id) {
-          params.append('list_id', list_id);
-        } else if (space_id) {
-          params.append('space_id', space_id);
-        }
-
-        // Always include location names to get list information
-        params.append('include_location_names', 'true');
-
-        // Handle include_all_users by fetching all team members and adding them as assignees filter
-        // Note: This only works for Workspace Owners/Admins
-        if (include_all_users) {
-          try {
-            const teamMembers = await getAllTeamMembers();
-            if (teamMembers.length > 0) {
-              params.append('assignee', teamMembers.join(','));
+          // Task-anchored: use the task's owning account rather than every account.
+          const cachedAccount = getRoute(`task:${task_id}`);
+          if (cachedAccount) {
+            allEntries = await fetchForAccount(cachedAccount);
+          } else if (include_all_users) {
+            // Route unknown and the assignee filter needs the account first - resolve
+            // it with a throwaway request, then fetch for real with that account.
+            // ponytail: 2 requests for this rare combo; not worth a bespoke resolver.
+            const probeParams = baseParams();
+            const probe = await cuFetch(
+              (acc) => `https://api.clickup.com/api/v2/team/${acc.teamId}/time_entries?${probeParams}`,
+              undefined,
+              `task:${task_id}`
+            );
+            if (!probe.ok) {
+              throw new Error(`Error fetching time entries: ${probe.status} ${probe.statusText}`);
             }
-          } catch (error) {
-            console.error('Warning: Could not fetch all team members. This feature requires Workspace Owner/Admin permissions.');
-            // Continue without all users - will only show current user's entries
+            allEntries = await fetchForAccount(getRoute(`task:${task_id}`)!);
+          } else {
+            const params = baseParams();
+            const response = await cuFetch(
+              (acc) => `https://api.clickup.com/api/v2/team/${acc.teamId}/time_entries?${params}`,
+              undefined,
+              `task:${task_id}`
+            );
+            if (!response.ok) {
+              throw new Error(`Error fetching time entries: ${response.status} ${response.statusText}`);
+            }
+            const account = getRoute(`task:${task_id}`)!;
+            const data = await response.json();
+            allEntries = Array.isArray(data.data) ? data.data : [];
+            allEntries.forEach((entry: any) => { entry._workspace = { teamId: account.teamId, name: account.name }; });
           }
+        } else {
+          // Team-scoped listing with no task anchor: aggregate every configured account.
+          const perAccount = await Promise.all(ACCOUNTS.map((account) => fetchForAccount(account)));
+          allEntries = perAccount.flat();
         }
 
-        const response = await fetch(`https://api.clickup.com/api/v2/team/${CONFIG.teamId}/time_entries?${params}`, {
-          headers: { Authorization: CONFIG.apiKey },
-        });
-
-        if (!response.ok) {
-          throw new Error(`Error fetching time entries: ${response.status} ${response.statusText}`);
-        }
-
-        const data = await response.json();
-        return processTimeEntriesData(data, task_id, start_date, end_date, include_all_users);
+        return processTimeEntriesData(allEntries, task_id, start_date, end_date, showWorkspace);
 
       } catch (error) {
         console.error('Error fetching time entries:', error);
@@ -140,23 +192,24 @@ export function registerTimeToolsRead(server: McpServer) {
 /**
  * Process the time entries data and return formatted hierarchical output
  */
-function processTimeEntriesData(data: any, task_id?: string, start_date?: string, end_date?: string, include_all_users?: boolean) {
-  if (!data.data || !Array.isArray(data.data)) {
-    const noEntriesMsg = task_id ? 
-      `No time entries found for task ${task_id}.` : 
+function processTimeEntriesData(entries: any[], task_id?: string, start_date?: string, end_date?: string, showWorkspace?: boolean) {
+  if (!Array.isArray(entries)) {
+    const noEntriesMsg = task_id ?
+      `No time entries found for task ${task_id}.` :
       'No time entries found.';
     return {
       content: [{ type: "text" as const, text: noEntriesMsg }],
     };
   }
 
-  const filteredEntries = data.data;
+  const filteredEntries = entries;
 
   // Create hierarchical structure: List → Task → User → Individual entries
   const hierarchy = new Map<string, {
     name: string;
     id: string;
     totalTime: number;
+    workspace?: { teamId: string; name: string };
     tasks: Map<string, {
       name: string;
       id: string;
@@ -173,14 +226,14 @@ function processTimeEntriesData(data: any, task_id?: string, start_date?: string
 
   filteredEntries.forEach((entry: any) => {
     const taskId = entry.task?.id || 'no-task';
-    
+
     // Use location names from include_location_names parameter
     const listId = entry.task_location?.list_id || 'no-list';
     const listName = entry.task_location?.list_name || 'No List';
     const taskName = entry.task?.name || 'No Task';
     const userId = entry.user?.id || 'no-user';
     const userName = entry.user?.username || 'Unknown User';
-    
+
     // Handle running timers (negative duration)
     let entryDurationMs = parseInt(entry.duration) || 0;
     const isRunningTimer = entryDurationMs < 0;
@@ -197,6 +250,7 @@ function processTimeEntriesData(data: any, task_id?: string, start_date?: string
         name: listName,
         id: listId,
         totalTime: 0,
+        workspace: entry._workspace,
         tasks: new Map()
       });
     }
@@ -240,13 +294,13 @@ function processTimeEntriesData(data: any, task_id?: string, start_date?: string
 
   // Format the hierarchical output
   const outputLines: string[] = [];
-  
+
   // Header with date range and total
-  const dateRange = start_date && end_date ? 
-    ` (${start_date.split('T')[0]} to ${end_date.split('T')[0]})` : 
+  const dateRange = start_date && end_date ?
+    ` (${start_date.split('T')[0]} to ${end_date.split('T')[0]})` :
     start_date ? ` (from ${start_date.split('T')[0]})` :
     end_date ? ` (until ${end_date.split('T')[0]})` : '';
-  
+
   outputLines.push(`Time Entries Summary${dateRange}`);
   outputLines.push(`Total: ${formatDuration(totalTimeMs)}`);
   outputLines.push('');
@@ -260,47 +314,49 @@ function processTimeEntriesData(data: any, task_id?: string, start_date?: string
     outputLines.push(`⚠️  Large result detected (${totalTasks} tasks). Showing summary only.`);
     outputLines.push(`💡 Use list_id, space_id, or date filters for detailed view.`);
     outputLines.push('');
-    
+
     for (const [listId, listData] of hierarchy.entries()) {
       const taskCount = listData.tasks.size;
-      outputLines.push(`📋 ${listData.name} (List: ${listId}) - ${formatDuration(listData.totalTime)} across ${taskCount} task${taskCount === 1 ? '' : 's'}`);
+      const workspaceLabel = showWorkspace && listData.workspace ? ` [${listData.workspace.name}, team_id: ${listData.workspace.teamId}]` : '';
+      outputLines.push(`📋 ${listData.name} (List: ${listId})${workspaceLabel} - ${formatDuration(listData.totalTime)} across ${taskCount} task${taskCount === 1 ? '' : 's'}`);
     }
   } else {
     // Show full hierarchical display
     for (const [listId, listData] of hierarchy.entries()) {
-      outputLines.push(`📋 ${listData.name} (List: ${listId}) - ${formatDuration(listData.totalTime)}`);
-      
+      const workspaceLabel = showWorkspace && listData.workspace ? ` [${listData.workspace.name}, team_id: ${listData.workspace.teamId}]` : '';
+      outputLines.push(`📋 ${listData.name} (List: ${listId})${workspaceLabel} - ${formatDuration(listData.totalTime)}`);
+
       for (const [taskId, taskData] of listData.tasks.entries()) {
         outputLines.push(`  ├─ 🎯 ${taskData.name} (Task: ${taskId}) - ${formatDuration(taskData.totalTime)}`);
-        
+
         const userEntries = Array.from(taskData.users.entries());
         for (let userIndex = 0; userIndex < userEntries.length; userIndex++) {
           const [userId, userData] = userEntries[userIndex];
           const isLastUser = userIndex === userEntries.length - 1;
           const userPrefix = isLastUser ? '  └─' : '  ├─';
           outputLines.push(`${userPrefix} ${userData.name}: ${formatDuration(userData.totalTime)}`);
-          
+
           // Add individual entries
           userData.entries.forEach((entry: any, entryIndex: number) => {
             const isLastEntry = entryIndex === userData.entries.length - 1;
-            const entryPrefix = isLastUser ? 
+            const entryPrefix = isLastUser ?
               (isLastEntry ? '      └─' : '      ├─') :
               (isLastEntry ? '  │   └─' : '  │   ├─');
-            
+
             const entryStart = formatEntryTime(parseInt(entry.start));
-            
+
             // Handle running timers
             const rawDuration = parseInt(entry.duration) || 0;
             const isRunningTimer = rawDuration < 0;
             let entryDuration: string;
-            
+
             if (isRunningTimer) {
               const currentDuration = Date.now() - parseInt(entry.start);
               entryDuration = `${formatDuration(currentDuration)} (running)`;
             } else {
               entryDuration = formatDuration(rawDuration);
             }
-            
+
             const entryDescription = entry.description ? ` | ${entry.description}` : '';
             outputLines.push(`${entryPrefix} ${entryStart} - ${entryDuration}${entryDescription}`);
           });
@@ -355,14 +411,18 @@ export function registerTimeToolsWrite(server: McpServer) {
           ...(description && { description })
         };
 
-        const response = await fetch(`https://api.clickup.com/api/v2/team/${CONFIG.teamId}/time_entries`, {
-          method: 'POST',
-          headers: { 
-            Authorization: CONFIG.apiKey,
-            'Content-Type': 'application/json'
+        // The task is the source of truth for which workspace this belongs to. JSON
+        // bodies are safe to retry across accounts, so this both resolves the owning
+        // account and performs the write in one call.
+        const response = await cuFetch(
+          (account) => `https://api.clickup.com/api/v2/team/${account.teamId}/time_entries`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestBody)
           },
-          body: JSON.stringify(requestBody)
-        });
+          `task:${task_id}`
+        );
 
         if (!response.ok) {
           const errorData = await response.json().catch(() => ({}));
@@ -370,12 +430,13 @@ export function registerTimeToolsWrite(server: McpServer) {
         }
 
         const timeEntry = await response.json();
+        const account = getRoute(`task:${task_id}`)!;
 
         // Format duration for display
         const displayHours = Math.floor(hours);
         const displayMinutes = Math.round((hours - displayHours) * 60);
-        const durationDisplay = displayHours > 0 ? 
-          `${displayHours}h ${displayMinutes}m` : 
+        const durationDisplay = displayHours > 0 ?
+          `${displayHours}h ${displayMinutes}m` :
           `${displayMinutes}m`;
 
         return {
@@ -386,6 +447,7 @@ export function registerTimeToolsWrite(server: McpServer) {
                 `Time entry created successfully!`,
                 `entry_id: ${timeEntry.data?.id || 'N/A'}`,
                 `task_id: ${task_id}`,
+                ...(ACCOUNTS.length > 1 ? [`workspace: ${account.name} (team_id: ${account.teamId})`] : []),
                 `duration: ${durationDisplay}`,
                 `start_time: ${timestampToIso(startTimeMs)}`,
                 ...(description ? [`description: ${description}`] : []),

@@ -3,6 +3,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CONFIG } from "./shared/config";
+import { ACCOUNTS, ClickUpAccount, disableAccount } from "./shared/accounts";
 import {getCurrentUser, getSpaceSearchIndex} from "./shared/utils";
 
 // Import tool registration functions
@@ -18,24 +19,72 @@ import { registerSpaceResources } from "./resources/space-resources";
 // Create server variable that will be initialized later
 let server: McpServer;
 
+/**
+ * Resolves the identity of every configured account.
+ *
+ * One expired token must not take the whole server down: the failing account is named,
+ * dropped from routing so nothing tries to use it, and the remaining workspaces keep
+ * working - the same tolerance the space index already has. Only a total failure is fatal.
+ */
+async function resolveAccountUsers(): Promise<{ account: ClickUpAccount, user: any }[]> {
+  const results = await Promise.all(ACCOUNTS.map(async (account) => {
+    try {
+      const userData = await getCurrentUser(account);
+      return { account, user: userData.user, error: undefined as unknown };
+    } catch (error) {
+      return { account, user: undefined, error: error as unknown };
+    }
+  }));
+
+  const describe = ({ account, error }: { account: ClickUpAccount, error: unknown }) =>
+    `${account.name} (team_id: ${account.teamId}): ${error instanceof Error ? error.message : error}`;
+
+  const failed = results.filter(result => result.error !== undefined);
+  const accountUsers = results.filter(result => result.error === undefined);
+
+  if (accountUsers.length === 0) {
+    throw new Error([
+      'Could not connect to any configured ClickUp workspace:',
+      ...failed.map(failure => `- ${describe(failure)}`)
+    ].join('\n'));
+  }
+
+  failed.forEach(failure => {
+    console.error(`Skipping workspace ${describe(failure)}`);
+    disableAccount(failure.account);
+  });
+
+  return accountUsers;
+}
+
 // Register tools based on mode with user data for enhanced documentation
 async function initializeServer() {
   console.error(`Starting ClickUp MCP in ${CONFIG.mode} mode`);
 
-  // Fetch current user and spaces for enhanced tool documentation and API health check
-  const [userData, spacesIndex] = await Promise.all([
-    getCurrentUser(),
+  // Fetch current user per account and spaces for enhanced tool documentation and API health check
+  const [accountUsers, spacesIndex] = await Promise.all([
+    resolveAccountUsers(),
     getSpaceSearchIndex()
   ]);
   const spaces = (spacesIndex as any)._docs || [];
-  console.error(`Connected as: ${userData.user.username} (${userData.user.email})`);
+  accountUsers.forEach(({ account, user }) => {
+    console.error(`Connected as: ${user.username} (${user.email}) — workspace: ${account.name} (team_id: ${account.teamId})`);
+  });
 
   // Filter out archived spaces and format as simple list
   const activeSpaces = spaces.filter((s: any) => !s.archived);
-  const formattedSpaces = activeSpaces
-    .map((s: any) => `- ${s.name} (space_id: ${s.id})`)
-    .join('\n');
-  
+  const formatSpaceLine = (s: any) => `- ${s.name} (space_id: ${s.id})`;
+  const formattedSpaces = ACCOUNTS.length === 1
+    ? activeSpaces.map(formatSpaceLine).join('\n')
+    : ACCOUNTS
+      .map(account => [
+        `## ${account.name} (team_id: ${account.teamId})`,
+        ...activeSpaces
+          .filter((s: any) => s._workspace?.teamId === account.teamId)
+          .map(formatSpaceLine)
+      ].join('\n'))
+      .join('\n\n');
+
   const instructions = [
     `ClickUp is a Ticket system. It is used to track tasks, bugs, and other work items.`,
     `Is you are asked for infos about projects or tasks, search for tasks or documents in ClickUp (this MCP) first.`,
@@ -101,12 +150,12 @@ Use the ClickUp search tools to find tasks assigned to me, and get detailed info
   if (CONFIG.mode === 'read-minimal') {
     // Core task context tools for AI coding assistance
     // Only getTaskById and searchTasks
-    registerTaskToolsRead(server, userData);
-    registerSearchTools(server, userData);
+    registerTaskToolsRead(server, accountUsers);
+    registerSearchTools(server, accountUsers);
   } else if (CONFIG.mode === 'read') {
     // All read-only tools
-    registerTaskToolsRead(server, userData);
-    registerSearchTools(server, userData);
+    registerTaskToolsRead(server, accountUsers);
+    registerSearchTools(server, accountUsers);
     registerSpaceTools(server);
     registerSpaceResources(server);
     registerListToolsRead(server);
@@ -114,9 +163,9 @@ Use the ClickUp search tools to find tasks assigned to me, and get detailed info
     registerDocumentToolsRead(server);
   } else if (CONFIG.mode === 'write') {
     // All tools (full functionality)
-    registerTaskToolsRead(server, userData);
-    registerTaskToolsWrite(server, userData);
-    registerSearchTools(server, userData);
+    registerTaskToolsRead(server, accountUsers);
+    registerTaskToolsWrite(server, accountUsers);
+    registerSearchTools(server, accountUsers);
     registerSpaceTools(server);
     registerSpaceResources(server);
     registerListToolsRead(server);

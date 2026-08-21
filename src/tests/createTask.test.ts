@@ -39,7 +39,7 @@ test("createTask posts task with defaults", async (t) => {
     },
   } as any;
 
-  registerTaskToolsWrite(serverStub, { user: { username: "me", id: "u1" } });
+  registerTaskToolsWrite(serverStub, [{ user: { username: "me", id: "u1" } }] as any);
 
   const result = await tools.createTask({ list_id: "list123", name: "New Task", description: "Desc" });
 
@@ -100,7 +100,7 @@ test("createTask applies tags via the dedicated tag endpoints", async (t) => {
     },
   } as any;
 
-  registerTaskToolsWrite(serverStub, { user: { username: "me", id: "u1" } });
+  registerTaskToolsWrite(serverStub, [{ user: { username: "me", id: "u1" } }] as any);
 
   const result = await tools.createTask({ list_id: "list123", name: "Tagged Task", tags: ["alpha", "beta gamma"] });
 

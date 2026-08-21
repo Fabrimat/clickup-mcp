@@ -35,7 +35,7 @@ test("addComment posts comment to task", async (t) => {
     },
   } as any;
 
-  registerTaskToolsWrite(serverStub, { user: { username: "me", id: "u1" } });
+  registerTaskToolsWrite(serverStub, [{ user: { username: "me", id: "u1" } }] as any);
 
   const result = await tools.addComment({ task_id: "task123", comment: "Nice" });
 
@@ -85,7 +85,7 @@ test("addComment converts markdown formatting to ClickUp blocks", async (t) => {
     },
   } as any;
 
-  registerTaskToolsWrite(serverStub, { user: { username: "me", id: "u1" } });
+  registerTaskToolsWrite(serverStub, [{ user: { username: "me", id: "u1" } }] as any);
 
   await tools.addComment({
     task_id: "task123",

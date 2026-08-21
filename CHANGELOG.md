@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+- **Multi-account support** - Access multiple ClickUp accounts as separate workspaces within a single MCP instance
+  - Configure additional accounts via numbered environment variables: `CLICKUP_API_KEY_2` + `CLICKUP_TEAM_ID_2`, and so on
+  - Optional display names per account: `CLICKUP_ACCOUNT_NAME`, `CLICKUP_ACCOUNT_NAME_2`, etc. (defaults to workspace name if not provided)
+  - Backward compatible: Account 1 configuration unchanged
+  - Automatic per-resource account routing: `getTaskById`, `readDocument`, and `getListInfo` transparently find resources in their owning workspace
+  - Cross-workspace aggregation: `searchTasks`, `searchSpaces`, and `searchDocuments` aggregate results from all configured accounts and label each result with its workspace name and team_id
+  - Per-token rate limit isolation: Each account has its own 100 requests/minute budget; multi-account does not consume account 1's limit
+
 ## [1.7.2] - 2026-08-17
 
 ### Added

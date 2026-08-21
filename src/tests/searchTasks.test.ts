@@ -65,7 +65,7 @@ test("searchTasks fetches missing task by id", async (t) => {
     },
   } as any;
 
-  registerSearchTools(serverStub, { user: { username: "me", id: "u1" } });
+  registerSearchTools(serverStub, [{ user: { username: "me", id: "u1" } }] as any);
 
   const result = await tools.searchTasks({ terms: ["abc123"] });
   assert.ok(directHit, "expected direct task fetch");
@@ -73,6 +73,35 @@ test("searchTasks fetches missing task by id", async (t) => {
 
   await mockAgent.close();
   t.mock.timers.reset();
+});
+
+test("searchTasks rejects an unknown team_id instead of silently filtering to nothing", async (t) => {
+  process.env.CLICKUP_API_KEY = "test-key";
+  process.env.CLICKUP_TEAM_ID = "team1";
+
+  const { registerSearchTools } = await import("../tools/search-tools");
+
+  // Deliberately no MockAgent/interceptors: an unknown team_id must be rejected
+  // before any network call is attempted.
+  const tools: Record<string, any> = {};
+  const serverStub = {
+    tool: (
+      name: string,
+      _desc: string,
+      _schema: any,
+      _opts: any,
+      handler: any,
+    ) => {
+      tools[name] = handler;
+    },
+  } as any;
+
+  registerSearchTools(serverStub, [{ user: { username: "me", id: "u1" } }] as any);
+
+  await assert.rejects(
+    () => tools.searchTasks({ team_id: "not-a-real-team" }),
+    /Unknown team_id not-a-real-team.*team1/,
+  );
 });
 
 test("searchTasks uses paginated index with filters", async (t) => {
@@ -193,7 +222,7 @@ test("searchTasks uses paginated index with filters", async (t) => {
     },
   } as any;
 
-  registerSearchTools(serverStub, { user: { username: "me", id: "u1" } });
+  registerSearchTools(serverStub, [{ user: { username: "me", id: "u1" } }] as any);
 
   const result = await tools.searchTasks({
     terms: ["bug"],

@@ -64,8 +64,11 @@ if (rawMode === 'read-minimal' || rawMode === 'read') {
  * field - as the literal `${user_config.x}` placeholder. Both mean "not configured"
  * and must fall back to the default rather than fail or turn into NaN.
  */
-function readOptionalEnv(name: string): string | undefined {
-  const raw = process.env[name]?.trim();
+export function readOptionalEnv(
+  name: string,
+  env: Record<string, string | undefined> = process.env
+): string | undefined {
+  const raw = env[name]?.trim();
   if (!raw || /^\$\{.*}$/.test(raw)) {
     return undefined;
   }
@@ -94,9 +97,9 @@ function parseNumericEnv(
   return value;
 }
 
+// Account credentials (CLICKUP_API_KEY[_N] / CLICKUP_TEAM_ID[_N]) are parsed and
+// validated in ./accounts - all API access routes through ACCOUNTS there.
 export const CONFIG = {
-  apiKey: process.env.CLICKUP_API_KEY!,
-  teamId: process.env.CLICKUP_TEAM_ID!,
   maxImages: process.env.MAX_IMAGES ? parseInt(process.env.MAX_IMAGES) : 4,
   maxResponseSizeMB: process.env.MAX_RESPONSE_SIZE_MB ? parseFloat(process.env.MAX_RESPONSE_SIZE_MB) : 1,
   // Upper bound for a single image uploaded to ClickUp. Unlike maxResponseSizeMB this is
@@ -116,7 +119,3 @@ export const CONFIG = {
   primaryLanguageHint: detectedLanguageHint, // Store the cleaned code directly
   mode: mcpMode,
 };
-
-if (!CONFIG.apiKey || !CONFIG.teamId) {
-  throw new Error("Missing Clickup API key or team ID");
-}

@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { CONFIG } from "../shared/config";
+import { ACCOUNTS, cuFetch, getRoute, registerRoute } from "../shared/accounts";
 import { generateListUrl, generateSpaceUrl } from "../shared/utils";
 
 export function registerListToolsRead(server: McpServer) {
@@ -22,22 +22,29 @@ export function registerListToolsRead(server: McpServer) {
     async ({ list_id }) => {
       try {
         // Get list details including statuses (try to get markdown content)
-        const listResponse = await fetch(`https://api.clickup.com/api/v2/list/${list_id}?include_markdown_description=true`, {
-          headers: { Authorization: CONFIG.apiKey },
-        });
+        const listResponse = await cuFetch(
+          `https://api.clickup.com/api/v2/list/${list_id}?include_markdown_description=true`,
+          undefined,
+          `list:${list_id}`
+        );
 
         if (!listResponse.ok) {
           throw new Error(`Error fetching list details: ${listResponse.status} ${listResponse.statusText}`);
         }
 
         const listData = await listResponse.json();
+        // The list route is now known, so the space it belongs to is known for free.
+        const account = getRoute(`list:${list_id}`)!;
+        if (listData.space?.id) {
+          registerRoute(`space:${listData.space.id}`, account);
+        }
 
         // Fetch space tags in parallel (don't let this fail the main request)
         let spaceTags: any[] = [];
         if (listData.space?.id) {
           try {
             const spaceTagsResponse = await fetch(`https://api.clickup.com/api/v2/space/${listData.space.id}/tag`, {
-              headers: { Authorization: CONFIG.apiKey },
+              headers: { Authorization: account.apiKey },
             });
             if (spaceTagsResponse.ok) {
               const spaceTagsData = await spaceTagsResponse.json();
@@ -51,11 +58,12 @@ export function registerListToolsRead(server: McpServer) {
         const responseLines = [
           `List Information:`,
           `list_id: ${list_id}`,
-          `list_url: ${generateListUrl(list_id)}`,
+          ...(ACCOUNTS.length > 1 ? [`workspace: ${account.name} (team_id: ${account.teamId})`] : []),
+          `list_url: ${generateListUrl(list_id, account.teamId)}`,
           `name: ${listData.name}`,
           `folder: ${listData.folder?.name || 'No folder'}`,
           `space: ${listData.space?.name || 'Unknown'} (${listData.space?.id || 'N/A'})`,
-          `space_url: ${generateSpaceUrl(listData.space?.id || '')}`,
+          `space_url: ${generateSpaceUrl(listData.space?.id || '', account.teamId)}`,
           `archived: ${listData.archived || false}`,
           `task_count: ${listData.task_count || 0}`,
         ];
@@ -142,15 +150,20 @@ export function registerListToolsWrite(server: McpServer) {
     async ({ list_id, append_description }) => {
       try {
         // Get current list info including description (try to get markdown content)
-        const listResponse = await fetch(`https://api.clickup.com/api/v2/list/${list_id}?include_markdown_description=true`, {
-          headers: { Authorization: CONFIG.apiKey },
-        });
+        const listResponse = await cuFetch(
+          `https://api.clickup.com/api/v2/list/${list_id}?include_markdown_description=true`,
+          undefined,
+          `list:${list_id}`
+        );
 
         if (!listResponse.ok) {
           throw new Error(`Error fetching list: ${listResponse.status} ${listResponse.statusText}`);
         }
 
         const listData = await listResponse.json();
+        // The route is now known (either just resolved, or already cached), so the
+        // write below reuses it directly instead of probing again.
+        const account = getRoute(`list:${list_id}`)!;
 
         // Handle append-only description update with markdown support
         const currentDescription = listData.markdown_description || listData.markdown_content || listData.content || "";
@@ -159,16 +172,15 @@ export function registerListToolsWrite(server: McpServer) {
         const finalDescription = currentDescription + separator + `**Edit (${timestamp}):** ${append_description}`;
 
         // Update the list description using markdown_content
-        const updateResponse = await fetch(`https://api.clickup.com/api/v2/list/${list_id}`, {
-          method: 'PUT',
-          headers: {
-            Authorization: CONFIG.apiKey,
-            'Content-Type': 'application/json'
+        const updateResponse = await cuFetch(
+          `https://api.clickup.com/api/v2/list/${list_id}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ markdown_content: finalDescription })
           },
-          body: JSON.stringify({
-            markdown_content: finalDescription
-          })
-        });
+          `list:${list_id}`
+        );
 
         if (!updateResponse.ok) {
           const errorData = await updateResponse.json().catch(() => ({}));
@@ -179,7 +191,10 @@ export function registerListToolsWrite(server: McpServer) {
           content: [
             {
               type: "text",
-              text: `Successfully appended content to list "${listData.name}". The new content has been added with timestamp (${timestamp}) while preserving existing description.`,
+              text: [
+                `Successfully appended content to list "${listData.name}". The new content has been added with timestamp (${timestamp}) while preserving existing description.`,
+                ...(ACCOUNTS.length > 1 ? [`workspace: ${account.name} (team_id: ${account.teamId})`] : []),
+              ].join('\n'),
             },
           ],
         };

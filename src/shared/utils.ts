@@ -1,4 +1,4 @@
-import {CONFIG} from "./config";
+import {ACCOUNTS, ClickUpAccount, cuFetch, getRoute, registerRoute} from "./accounts";
 import Fuse from 'fuse.js';
 
 const GLOBAL_REFRESH_INTERVAL = 60000; // 60 seconds - that is the rate limit time frame
@@ -12,41 +12,44 @@ export function isTaskId(str: string): boolean {
   return /^[a-z0-9]{6,9}$/i.test(str);
 }
 
-// Cache for current user info to avoid repeated API calls and race conditions
-let cachedUserPromise: Promise<any> | null = null;
+// Cache for current user info per account to avoid repeated API calls and race conditions
+const cachedUserPromises = new Map<string, Promise<any>>();
 
 /**
- * Get current authenticated user information from ClickUp API
+ * Get current authenticated user information from ClickUp API for one account
  * Caches the promise to prevent race conditions on concurrent calls
  */
-export async function getCurrentUser() {
+export async function getCurrentUser(account: ClickUpAccount) {
   // Return cached promise if available
-  if (cachedUserPromise) {
-    return cachedUserPromise;
+  const cachedUser = cachedUserPromises.get(account.teamId);
+  if (cachedUser) {
+    return cachedUser;
   }
 
   // Create the fetch promise
   const fetchPromise = (async () => {
     const userResponse = await fetch("https://api.clickup.com/api/v2/user", {
-      headers: { Authorization: CONFIG.apiKey },
+      headers: { Authorization: account.apiKey },
     });
 
     if (!userResponse.ok) {
-      throw new Error(`Error fetching user info: ${userResponse.status} ${userResponse.statusText}`);
+      // Name the account: with several tokens configured, a bare status tells nobody
+      // which one is broken.
+      throw new Error(`Error fetching user info for workspace ${account.name} (team_id: ${account.teamId}): ${userResponse.status} ${userResponse.statusText}`);
     }
 
     return await userResponse.json();
   })();
 
   // Cache the promise
-  cachedUserPromise = fetchPromise;
-  
+  cachedUserPromises.set(account.teamId, fetchPromise);
+
   // Auto-cleanup after 60 seconds
   setTimeout(() => {
-    cachedUserPromise = null;
-    console.error(`Auto-cleaned user data cache`);
+    cachedUserPromises.delete(account.teamId);
+    console.error(`Auto-cleaned user data cache for ${account.teamId}`);
   }, GLOBAL_REFRESH_INTERVAL);
-  
+
   return fetchPromise;
 }
 
@@ -68,9 +71,10 @@ export function getSpaceDetails(spaceId: string): Promise<any> {
     return cachedSpace;
   }
 
-  const fetchPromise = fetch(
+  const fetchPromise = cuFetch(
     `https://api.clickup.com/api/v2/space/${spaceId}`,
-    {headers: {Authorization: CONFIG.apiKey}})
+    undefined,
+    `space:${spaceId}`)
     .then(res => {
       if (!res.ok) {
         throw new Error(`Error fetching space ${spaceId}: ${res.status}`);
@@ -96,13 +100,15 @@ const taskIndices: Map<string, Promise<Fuse<any>>> = new Map();
 export async function getTaskSearchIndex(
   space_ids?: string[],
   list_ids?: string[],
-  assignees?: string[]
+  assignees?: string[],
+  assignedToMe?: boolean
 ): Promise<Fuse<any> | null> {
   // Create cache key from sorted filter arrays
   const key = JSON.stringify({
     space_ids: space_ids?.sort(),
     list_ids: list_ids?.sort(),
-    assignees: assignees?.sort()
+    assignees: assignees?.sort(),
+    assignedToMe: assignedToMe ?? false
   });
 
   // Check for existing valid index promise
@@ -114,7 +120,7 @@ export async function getTaskSearchIndex(
   // Create the fetch promise
   const fetchPromise = (async (): Promise<Fuse<any>> => {
     console.error(`Refreshing task index for filters: ${key}`);
-    const tasks = await fetchTasks(space_ids, list_ids, assignees);
+    const tasks = await fetchTasks(space_ids, list_ids, assignees, assignedToMe);
     const index = createFuseIndex(tasks);
     console.error(`Task index created with ${tasks.length} tasks`);
     return index;
@@ -131,43 +137,88 @@ export async function getTaskSearchIndex(
 }
 
 /**
- * Fetch tasks using team endpoint with dynamic filters
+ * Which accounts can possibly answer a space-filtered task query.
+ *
+ * Once the space routes are known we can skip accounts that own none of the requested
+ * spaces, which matters because every account costs another page fan-out against the
+ * shared 100 requests/minute budget.
+ */
+function accountsForSpaces(space_ids?: string[]): ClickUpAccount[] {
+  if (ACCOUNTS.length === 1 || !space_ids?.length) {
+    return ACCOUNTS;
+  }
+  const owners = new Set(
+    space_ids.map(id => getRoute(`space:${id}`)?.teamId).filter(Boolean) as string[]
+  );
+  if (owners.size === 0) {
+    return ACCOUNTS;
+  }
+  return ACCOUNTS.filter(account => owners.has(account.teamId));
+}
+
+/**
+ * Fetch tasks using team endpoint with dynamic filters, across all accounts
  */
 async function fetchTasks(
   space_ids?: string[],
   list_ids?: string[],
-  assignees?: string[]
+  assignees?: string[],
+  assignedToMe?: boolean
 ): Promise<any[]> {
-  const queryParams = ['order_by=updated', 'subtasks=true'];
+  // ponytail: pages fan out per account (30 unfiltered), so N accounts cost N x pages
+  // of the 100/min budget - add a shared request budget if that ever bites.
+  const perAccount = await Promise.all(accountsForSpaces(space_ids).map(async (account) => {
+    // User ids are per-workspace, so "me" has to be resolved against each account.
+    const accountAssignees = assignedToMe
+      ? [String((await getCurrentUser(account)).user.id)]
+      : assignees;
 
-  // Add filter parameters
-  if (space_ids?.length) {
-    space_ids.forEach(id => queryParams.push(`space_ids[]=${id}`));
-  }
-  if (list_ids?.length) {
-    list_ids.forEach(id => queryParams.push(`list_ids[]=${id}`));
-  }
-  if (assignees?.length) {
-    assignees.forEach(id => queryParams.push(`assignees[]=${id}`));
-  }
+    const queryParams = ['order_by=updated', 'subtasks=true'];
 
-  const queryString = queryParams.join('&');
-
-  // Fetch multiple pages in parallel
-  const maxPages = space_ids?.length || list_ids?.length || assignees?.length ? 10 : 30; // Fewer pages for filtered searches
-  const taskListsPromises = [...Array(maxPages)].map(async (_, i) => {
-    const url = `https://api.clickup.com/api/v2/team/${CONFIG.teamId}/task?${queryString}&page=${i}`;
-    try {
-      const res = await fetch(url, {headers: {Authorization: CONFIG.apiKey}});
-      return await res.json();
-    } catch (e) {
-      console.error(`Error fetching page ${i}:`, e);
-      return {tasks: []};
+    // Add filter parameters
+    if (space_ids?.length) {
+      space_ids.forEach(id => queryParams.push(`space_ids[]=${id}`));
     }
-  });
+    if (list_ids?.length) {
+      list_ids.forEach(id => queryParams.push(`list_ids[]=${id}`));
+    }
+    if (accountAssignees?.length) {
+      accountAssignees.forEach(id => queryParams.push(`assignees[]=${id}`));
+    }
 
-  const taskLists = await Promise.all(taskListsPromises);
-  return taskLists.flatMap(taskList => taskList.tasks || []);
+    const queryString = queryParams.join('&');
+
+    // Fetch multiple pages in parallel
+    const maxPages = space_ids?.length || list_ids?.length || accountAssignees?.length ? 10 : 30; // Fewer pages for filtered searches
+    const taskListsPromises = [...Array(maxPages)].map(async (_, i) => {
+      const url = `https://api.clickup.com/api/v2/team/${account.teamId}/task?${queryString}&page=${i}`;
+      try {
+        const res = await fetch(url, {headers: {Authorization: account.apiKey}});
+        return await res.json();
+      } catch (e) {
+        console.error(`Error fetching page ${i}:`, e);
+        return {tasks: []};
+      }
+    });
+
+    const taskLists = await Promise.all(taskListsPromises);
+    const tasks: any[] = taskLists.flatMap(taskList => taskList.tasks || []);
+
+    tasks.forEach(task => {
+      task._workspace = {teamId: account.teamId, name: account.name};
+      registerRoute(`task:${task.id}`, account);
+      if (task.space?.id) {
+        registerRoute(`space:${task.space.id}`, account);
+      }
+      if (task.list?.id) {
+        registerRoute(`list:${task.list.id}`, account);
+      }
+    });
+
+    return tasks;
+  }));
+
+  return perAccount.flat();
 }
 
 /**
@@ -204,45 +255,45 @@ export function generateTaskUrl(taskId: string): string {
 /**
  * Generate a ClickUp list URL from a list ID
  */
-export function generateListUrl(listId: string): string {
-  return `https://app.clickup.com/${CONFIG.teamId}/v/li/${listId}`;
+export function generateListUrl(listId: string, teamId: string): string {
+  return `https://app.clickup.com/${teamId}/v/li/${listId}`;
 }
 
 /**
  * Generate a ClickUp space URL from a space ID
  */
-export function generateSpaceUrl(spaceId: string): string {
-  return `https://app.clickup.com/${CONFIG.teamId}/v/s/${spaceId}`;
+export function generateSpaceUrl(spaceId: string, teamId: string): string {
+  return `https://app.clickup.com/${teamId}/v/s/${spaceId}`;
 }
 
 /**
  * Generate a ClickUp folder URL from a folder ID
  */
-export function generateFolderUrl(folderId: string): string {
-  return `https://app.clickup.com/${CONFIG.teamId}/v/f/${folderId}`;
+export function generateFolderUrl(folderId: string, teamId: string): string {
+  return `https://app.clickup.com/${teamId}/v/f/${folderId}`;
 }
 
 /**
  * Generate a ClickUp document URL from a document ID and optional page ID
  */
-export function generateDocumentUrl(docId: string, pageId?: string): string {
+export function generateDocumentUrl(docId: string, teamId: string, pageId?: string): string {
   if (pageId) {
-    return `https://app.clickup.com/${CONFIG.teamId}/v/dc/${docId}/${pageId}`;
+    return `https://app.clickup.com/${teamId}/v/dc/${docId}/${pageId}`;
   }
-  return `https://app.clickup.com/${CONFIG.teamId}/v/dc/${docId}`;
+  return `https://app.clickup.com/${teamId}/v/dc/${docId}`;
 }
 
 /**
  * Format space content as tree structure
  * Shared function used by both searchSpaces tool and space resources
  */
-export function formatSpaceTree(space: any, lists: any[], folders: any[], documents: any[]): string {
+export function formatSpaceTree(space: any, lists: any[], folders: any[], documents: any[], teamId: string): string {
   const spaceLines: string[] = [];
   const totalLists = lists.length + folders.reduce((sum, f) => sum + (f.lists?.length || 0), 0);
 
   // Space header
   spaceLines.push(
-    `🏢 SPACE: ${space.name} (space_id: ${space.id}${space.private ? ', private' : ''}${space.archived ? ', archived' : ''}) ${generateSpaceUrl(space.id)}`,
+    `🏢 SPACE: ${space.name} (space_id: ${space.id}${space.private ? ', private' : ''}${space.archived ? ', archived' : ''}) ${generateSpaceUrl(space.id, teamId)}`,
     `   ${totalLists} lists, ${folders.length} folders, ${documents.length} documents`
   );
 
@@ -262,7 +313,7 @@ export function formatSpaceTree(space: any, lists: any[], folders: any[], docume
         ...(list.private ? ['private'] : []),
         ...(list.archived ? ['archived'] : [])
       ].join(', ');
-      const listLine = `${treeChar} 📝 ${list.name} (list_id: ${list.id}${extraInfo ? `, ${extraInfo}` : ''}) ${generateListUrl(list.id)}`;
+      const listLine = `${treeChar} 📝 ${list.name} (list_id: ${list.id}${extraInfo ? `, ${extraInfo}` : ''}) ${generateListUrl(list.id, teamId)}`;
       spaceLines.push(listLine);
     });
   }
@@ -281,7 +332,7 @@ export function formatSpaceTree(space: any, lists: any[], folders: any[], docume
         ...(folder.archived ? ['archived'] : [])
       ].join(', ');
       
-      const folderLine = `${folderTreeChar} 📂 ${folder.name} (folder_id: ${folder.id}${folderExtraInfo ? `, ${folderExtraInfo}` : ''}) ${generateFolderUrl(folder.id)}`;
+      const folderLine = `${folderTreeChar} 📂 ${folder.name} (folder_id: ${folder.id}${folderExtraInfo ? `, ${folderExtraInfo}` : ''}) ${generateFolderUrl(folder.id, teamId)}`;
       spaceLines.push(folderLine);
 
       // Lists within this folder
@@ -294,7 +345,7 @@ export function formatSpaceTree(space: any, lists: any[], folders: any[], docume
             ...(list.private ? ['private'] : []),
             ...(list.archived ? ['archived'] : [])
           ].join(', ');
-          const listLine = `${folderContinuation}${listTreeChar} 📝 ${list.name} (list_id: ${list.id}${listExtraInfo ? `, ${listExtraInfo}` : ''}) ${generateListUrl(list.id)}`;
+          const listLine = `${folderContinuation}${listTreeChar} 📝 ${list.name} (list_id: ${list.id}${listExtraInfo ? `, ${listExtraInfo}` : ''}) ${generateListUrl(list.id, teamId)}`;
           spaceLines.push(listLine);
         });
       }
@@ -306,7 +357,7 @@ export function formatSpaceTree(space: any, lists: any[], folders: any[], docume
     documents.forEach((document: any, docIndex) => {
       const isLastDocument = docIndex === documents.length - 1;
       const docTreeChar = isLastDocument ? '└──' : '├──';
-      const docLine = `${docTreeChar} 📄 ${document.name} (doc_id: ${document.id}) ${generateDocumentUrl(document.id)}`;
+      const docLine = `${docTreeChar} 📄 ${document.name} (doc_id: ${document.id}) ${generateDocumentUrl(document.id, teamId)}`;
       spaceLines.push(docLine);
     });
   }
@@ -329,33 +380,51 @@ export async function getSpaceSearchIndex(): Promise<Fuse<any> | null> {
 
   // Create the fetch promise
   const fetchPromise = (async (): Promise<Fuse<any> | null> => {
-    try {
-      const url = `https://api.clickup.com/api/v2/team/${CONFIG.teamId}/space`;
-      const response = await fetch(url, {
-        headers: { Authorization: CONFIG.apiKey },
-      });
+    // One request per account, in parallel. Every space also teaches the router which
+    // account owns it, which is what lets later per-space calls skip the probing.
+    const perAccount = await Promise.all(ACCOUNTS.map(async (account) => {
+      try {
+        const url = `https://api.clickup.com/api/v2/team/${account.teamId}/space`;
+        const response = await fetch(url, {
+          headers: { Authorization: account.apiKey },
+        });
 
-      if (!response.ok) {
-        throw new Error(`Error fetching spaces: ${response.status} ${response.statusText}`);
+        if (!response.ok) {
+          throw new Error(`Error fetching spaces: ${response.status} ${response.statusText}`);
+        }
+
+        const data = await response.json();
+        const spacesData: any[] = data.spaces || [];
+
+        spacesData.forEach(space => {
+          space._workspace = { teamId: account.teamId, name: account.name };
+          registerRoute(`space:${space.id}`, account);
+        });
+
+        return spacesData;
+      } catch (error) {
+        console.error(`Error fetching spaces for workspace ${account.name} (team_id: ${account.teamId}):`, error);
+        return null;
       }
+    }));
 
-      const data = await response.json();
-      const spacesData = data.spaces || [];
-
-      // Create Fuse search index
-      return new Fuse(spacesData as any[], {
-        keys: [
-          { name: 'name', weight: 0.7 },
-          { name: 'id', weight: 0.6 }
-        ],
-        includeScore: true,
-        threshold: 0.4,
-        minMatchCharLength: 1,
-      });
-    } catch (error) {
-      console.error('Error creating space search index:', error);
+    // Only give up entirely if no account answered - a single broken token should not
+    // hide the workspaces that did respond.
+    if (perAccount.every(spaces => spaces === null)) {
+      console.error('Error creating space search index: no workspace returned spaces');
       return null;
     }
+
+    // Create Fuse search index
+    return new Fuse(perAccount.flatMap(spaces => spaces ?? []), {
+      keys: [
+        { name: 'name', weight: 0.7 },
+        { name: 'id', weight: 0.6 }
+      ],
+      includeScore: true,
+      threshold: 0.4,
+      minMatchCharLength: 1,
+    });
   })();
 
   // Cache the promise
@@ -374,6 +443,37 @@ export async function getSpaceSearchIndex(): Promise<Fuse<any> | null> {
 const listCache = new Map<string, Promise<any>>(); // Cache for space lists/folders
 
 /**
+ * Find the account that owns a space.
+ *
+ * With a single account this is free. With several, the space index registers every
+ * space in one request per account, which is cheaper than probing per endpoint - and
+ * getting this wrong is not a loud error: the v3 docs endpoint answers with zero docs
+ * for a space that belongs to another workspace.
+ */
+async function resolveSpaceAccount(spaceId: string): Promise<ClickUpAccount> {
+  const cached = getRoute(`space:${spaceId}`);
+  if (cached) {
+    return cached;
+  }
+
+  await getSpaceSearchIndex();
+  const fromIndex = getRoute(`space:${spaceId}`);
+  if (fromIndex) {
+    return fromIndex;
+  }
+
+  // Not in any space list (e.g. archived or not visible there) - probing the space
+  // endpoint registers the route as a side effect.
+  await getSpaceDetails(spaceId);
+  const fromDetails = getRoute(`space:${spaceId}`);
+  if (fromDetails) {
+    return fromDetails;
+  }
+
+  throw new Error(`Could not determine the workspace of space ${spaceId}`);
+}
+
+/**
  * Get lists, folders, and documents for a specific space with caching
  */
 export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], folders: any[], documents: any[] }> {
@@ -388,9 +488,11 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
   // Fetch content with parallel requests
   const fetchPromise = (async () => {
     try {
+      const account = await resolveSpaceAccount(spaceId);
+
       const [folders, lists, documents] = await Promise.all([
         fetch(`https://api.clickup.com/api/v2/space/${spaceId}/folder`, {
-          headers: {Authorization: CONFIG.apiKey},
+          headers: {Authorization: account.apiKey},
         })
           .then(response => response.json())
           .then(json => json.folders || [])
@@ -399,7 +501,7 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
             return []
           }),
         fetch(`https://api.clickup.com/api/v2/space/${spaceId}/list`, {
-          headers: {Authorization: CONFIG.apiKey},
+          headers: {Authorization: account.apiKey},
         })
           .then(response => response.json())
           .then(json => json.lists || [])
@@ -407,8 +509,8 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
             console.error(e);
             return []
           }),
-        fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs?parent_id=${spaceId}`, {
-          headers: {Authorization: CONFIG.apiKey},
+        fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs?parent_id=${spaceId}`, {
+          headers: {Authorization: account.apiKey},
         })
           .then(response => response.json())
           .then(json => json.docs || [])
@@ -423,7 +525,7 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
         try {
           const folderListResponse = await fetch(
             `https://api.clickup.com/api/v2/folder/${folder.id}/list`,
-            { headers: { Authorization: CONFIG.apiKey } }
+            { headers: { Authorization: account.apiKey } }
           );
           if (folderListResponse.ok) {
             const folderListData = await folderListResponse.json();
@@ -458,23 +560,24 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
   return fetchPromise;
 }
 
-// Cache for team members to avoid repeated API calls and race conditions
-let cachedTeamMembersPromise: Promise<string[]> | null = null;
+// Cache for team members per account to avoid repeated API calls and race conditions
+const cachedTeamMembersPromises = new Map<string, Promise<string[]>>();
 
 /**
- * Gets all team members from ClickUp API with caching
+ * Gets all team members of one account from ClickUp API with caching
  */
-export async function getAllTeamMembers(): Promise<string[]> {
+export async function getAllTeamMembers(account: ClickUpAccount): Promise<string[]> {
   // Return cached promise if available
-  if (cachedTeamMembersPromise) {
-    return cachedTeamMembersPromise;
+  const cachedTeamMembers = cachedTeamMembersPromises.get(account.teamId);
+  if (cachedTeamMembers) {
+    return cachedTeamMembers;
   }
 
   // Create the fetch promise
   const fetchPromise = (async (): Promise<string[]> => {
     try {
       const response = await fetch(`https://api.clickup.com/api/v2/team`, {
-        headers: { Authorization: CONFIG.apiKey },
+        headers: { Authorization: account.apiKey },
       });
 
       if (!response.ok) {
@@ -488,9 +591,9 @@ export async function getAllTeamMembers(): Promise<string[]> {
       }
 
       // Find the team that matches our configured team ID and extract all user IDs
-      const currentTeam = data.teams.find((team: any) => team.id === CONFIG.teamId);
+      const currentTeam = data.teams.find((team: any) => team.id === account.teamId);
       if (!currentTeam || !currentTeam.members || !Array.isArray(currentTeam.members)) {
-        console.error(`Team ${CONFIG.teamId} not found or has no members`);
+        console.error(`Team ${account.teamId} not found or has no members`);
         return [];
       }
 
@@ -502,14 +605,14 @@ export async function getAllTeamMembers(): Promise<string[]> {
   })();
 
   // Cache the promise
-  cachedTeamMembersPromise = fetchPromise;
-  
+  cachedTeamMembersPromises.set(account.teamId, fetchPromise);
+
   // Auto-cleanup after 60 seconds
   setTimeout(() => {
-    cachedTeamMembersPromise = null;
-    console.error(`Auto-cleaned team members cache`);
+    cachedTeamMembersPromises.delete(account.teamId);
+    console.error(`Auto-cleaned team members cache for ${account.teamId}`);
   }, GLOBAL_REFRESH_INTERVAL);
-  
+
   return fetchPromise;
 }
 

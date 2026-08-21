@@ -1,14 +1,14 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { CONFIG } from "../shared/config";
-import { generateDocumentUrl } from "../shared/utils";
+import { ACCOUNTS, ClickUpAccount, cuFetch, getRoute, registerRoute } from "../shared/accounts";
+import { generateDocumentUrl, getSpaceDetails } from "../shared/utils";
 
 /**
  * Helper function to recursively extract all pages from nested page structure
  */
 function extractAllPages(pageGroup: any): any[] {
   const allPages = [];
-  
+
   // Add the page itself
   allPages.push({
     id: pageGroup.id,
@@ -16,14 +16,14 @@ function extractAllPages(pageGroup: any): any[] {
     doc_id: pageGroup.doc_id,
     parent_page_id: pageGroup.parent_page_id || null
   });
-  
+
   // Recursively add nested pages
   if (pageGroup.pages && Array.isArray(pageGroup.pages)) {
     pageGroup.pages.forEach((nestedPage: any) => {
       allPages.push(...extractAllPages(nestedPage));
     });
   }
-  
+
   return allPages;
 }
 
@@ -36,18 +36,53 @@ function displayPageHierarchy(pageGroup: any, currentPageId: string, depth: numb
   const isCurrentPage = pageGroup.id === currentPageId;
   const prefix = isCurrentPage ? '▶️ ' : '   ';
   const pageIndicator = isCurrentPage ? ' ← **Currently viewing**' : '';
-  
+
   // Display this page
   result.push(`${indent}${prefix}${pageGroup.name} (${pageGroup.id})${pageIndicator}`);
-  
+
   // Recursively display nested pages
   if (pageGroup.pages && Array.isArray(pageGroup.pages)) {
     pageGroup.pages.forEach((nestedPage: any) => {
       result.push(...displayPageHierarchy(nestedPage, currentPageId, depth + 1));
     });
   }
-  
+
   return result;
+}
+
+/**
+ * Resolves which account owns the parent (space or list) a new document is being
+ * created in. Both branches short-circuit to a free getRoute() lookup - with a
+ * single account that always resolves immediately without an extra request. Only
+ * with several accounts and an unrouted parent does this cost one extra call.
+ */
+async function resolveParentAccount(
+  space_id?: string,
+  list_id?: string
+): Promise<{ account: ClickUpAccount; usedFallback: boolean }> {
+  if (space_id) {
+    let account = getRoute(`space:${space_id}`);
+    if (!account) {
+      await getSpaceDetails(space_id).catch(() => undefined);
+      account = getRoute(`space:${space_id}`);
+    }
+    return account ? { account, usedFallback: false } : { account: ACCOUNTS[0], usedFallback: true };
+  }
+  if (list_id) {
+    let account = getRoute(`list:${list_id}`);
+    if (!account) {
+      const response = await cuFetch(
+        `https://api.clickup.com/api/v2/list/${list_id}`,
+        undefined,
+        `list:${list_id}`
+      );
+      if (response.ok) {
+        account = getRoute(`list:${list_id}`);
+      }
+    }
+    return account ? { account, usedFallback: false } : { account: ACCOUNTS[0], usedFallback: true };
+  }
+  return { account: ACCOUNTS[0], usedFallback: true };
 }
 
 export function registerDocumentToolsRead(server: McpServer) {
@@ -58,7 +93,7 @@ export function registerDocumentToolsRead(server: McpServer) {
       "Documents can be discovered via searchSpaces (which includes documents in space tree) or by direct URL from the user or within tasks.",
       "Always use the document URL when referencing documents in conversations or sharing with others.",
       "The response provides complete document metadata, page structure, and requested page content.",
-      `Document URLs look like this: ${generateDocumentUrl('doc_id', 'page_id')}`,
+      `Document URLs look like this: ${generateDocumentUrl('doc_id', ACCOUNTS[0].teamId, 'page_id')}`,
     ].join("\n"),
     {
       doc_id: z
@@ -75,19 +110,24 @@ export function registerDocumentToolsRead(server: McpServer) {
     },
     async ({ doc_id, page }) => {
       try {
-        // First get the document details and page structure
-        const [docResponse, pagesResponse] = await Promise.all([
-          fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}`, {
-            headers: { Authorization: CONFIG.apiKey },
-          }),
-          fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}/pageListing`, {
-            headers: { Authorization: CONFIG.apiKey },
-          })
-        ]);
+        // First get the document details - the v3 docs API embeds the team id in the
+        // URL, so this is what resolves (or confirms) the owning account.
+        const docResponse = await cuFetch(
+          (account) => `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}`,
+          undefined,
+          `doc:${doc_id}`
+        );
 
         if (!docResponse.ok) {
           throw new Error(`Error fetching document: ${docResponse.status} ${docResponse.statusText}`);
         }
+
+        // The account is now known - reuse it directly for every follow-up call.
+        const account = getRoute(`doc:${doc_id}`)!;
+
+        const pagesResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pageListing`, {
+          headers: { Authorization: account.apiKey },
+        });
 
         if (!pagesResponse.ok) {
           throw new Error(`Error fetching pages: ${pagesResponse.status} ${pagesResponse.statusText}`);
@@ -95,12 +135,12 @@ export function registerDocumentToolsRead(server: McpServer) {
 
         const docData = await docResponse.json();
         const pagesData = await pagesResponse.json();
-        
+
         const doc = docData; // Document data is flat
         // Extract all pages while preserving hierarchy for display
         const pages: any[] = [];
         const hierarchicalPages = pagesData; // Keep original structure for hierarchy display
-        
+
         // Extract flat list of pages for searching and navigation
         pagesData.forEach((pageGroup: any) => {
           pages.push(...extractAllPages(pageGroup));
@@ -111,7 +151,7 @@ export function registerDocumentToolsRead(server: McpServer) {
             content: [{
               type: "text",
               text: `📄 **Document: ${doc.name}** (doc_id: ${doc_id})
-📎 Document URL: ${generateDocumentUrl(doc_id)}
+📎 Document URL: ${generateDocumentUrl(doc_id, account.teamId)}${ACCOUNTS.length > 1 ? `\nWorkspace: ${account.name} (team_id: ${account.teamId})` : ''}
 
 ⚠️ This document exists but has no pages yet.
 
@@ -129,8 +169,8 @@ export function registerDocumentToolsRead(server: McpServer) {
           targetPage = pages.find((p: any) => p.id === page || p.name === page);
           if (!targetPage) {
             return {
-              content: [{ 
-                type: "text", 
+              content: [{
+                type: "text",
                 text: `Page "${page}" not found in document "${doc.name}". Available pages: ${pages.map((p: any) => `"${p.name}" (${p.id})`).join(', ')}`
               }],
             };
@@ -141,8 +181,8 @@ export function registerDocumentToolsRead(server: McpServer) {
         }
 
         // Get the specific page content
-        const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}/pages/${targetPage.id}`, {
-          headers: { Authorization: CONFIG.apiKey },
+        const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pages/${targetPage.id}`, {
+          headers: { Authorization: account.apiKey },
         });
 
         if (!pageResponse.ok) {
@@ -154,14 +194,17 @@ export function registerDocumentToolsRead(server: McpServer) {
 
         // Build the response
         const result = [];
-        
+
         // Document header with metadata
         result.push(`doc_id: ${doc.id}`)
         result.push(`Document Title: ${doc.name}`);
-        result.push(`Document URL: ${generateDocumentUrl(doc_id)}`);
+        result.push(`Document URL: ${generateDocumentUrl(doc_id, account.teamId)}`);
+        if (ACCOUNTS.length > 1) {
+          result.push(`Workspace: ${account.name} (team_id: ${account.teamId})`);
+        }
         result.push(`Current page_id: ${targetPage.id}`);
         result.push(`Current Page Title: ${pageContent.name}`);
-        result.push(`Current Page URL: ${generateDocumentUrl(doc_id, targetPage.id)}`);
+        result.push(`Current Page URL: ${generateDocumentUrl(doc_id, account.teamId, targetPage.id)}`);
 
         // Page structure overview with hierarchy
         result.push('Page Structure:');
@@ -264,14 +307,17 @@ export function registerDocumentToolsWrite(server: McpServer) {
           };
         }
 
-        const response = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}/pages/${page_id}`, {
-          method: 'PUT',
-          headers: {
-            Authorization: CONFIG.apiKey,
-            'Content-Type': 'application/json',
+        // JSON bodies are safe to retry across accounts (a wrong-account PUT 401s with
+        // no side effect), so this resolves the account and performs the write in one go.
+        const response = await cuFetch(
+          (account) => `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pages/${page_id}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestBody),
           },
-          body: JSON.stringify(requestBody),
-        });
+          `doc:${doc_id}`
+        );
 
         if (!response.ok) {
           const errorText = await response.text();
@@ -293,11 +339,13 @@ export function registerDocumentToolsWrite(server: McpServer) {
         }
 
         const pageName = updatedPage.name || name || "page";
+        const account = getRoute(`doc:${doc_id}`)!;
+        const workspaceLine = ACCOUNTS.length > 1 ? `\nWorkspace: ${account.name} (team_id: ${account.teamId})` : '';
 
         return {
           content: [{
             type: "text",
-            text: `✅ Successfully updated page "${pageName}" (page_id: ${page_id})\n\nPage URL: ${generateDocumentUrl(doc_id, page_id)}`
+            text: `✅ Successfully updated page "${pageName}" (page_id: ${page_id})${workspaceLine}\n\nPage URL: ${generateDocumentUrl(doc_id, account.teamId, page_id)}`
           }],
         };
 
@@ -381,6 +429,9 @@ export function registerDocumentToolsWrite(server: McpServer) {
 
         // Case 1: Create new document in space or list
         if (space_id || list_id) {
+          // A brand new document has no doc_id yet to route by, so the parent
+          // (space or list) is what tells us which account it belongs to.
+          const { account, usedFallback } = await resolveParentAccount(space_id, list_id);
           const parentId = space_id || list_id;
           const parentType = space_id ? 4 : 6; // 4=Space, 6=List
 
@@ -394,10 +445,10 @@ export function registerDocumentToolsWrite(server: McpServer) {
             }
           };
 
-          const docResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs`, {
+          const docResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs`, {
             method: 'POST',
             headers: {
-              Authorization: CONFIG.apiKey,
+              Authorization: account.apiKey,
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(docRequestBody),
@@ -410,6 +461,7 @@ export function registerDocumentToolsWrite(server: McpServer) {
 
           const docData = await docResponse.json();
           const newDocId = docData.id;
+          registerRoute(`doc:${newDocId}`, account);
 
           // Create the first page
           const pageRequestBody = {
@@ -417,10 +469,10 @@ export function registerDocumentToolsWrite(server: McpServer) {
             content: content || '',
           };
 
-          const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${newDocId}/pages`, {
+          const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${newDocId}/pages`, {
             method: 'POST',
             headers: {
-              Authorization: CONFIG.apiKey,
+              Authorization: account.apiKey,
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(pageRequestBody),
@@ -434,10 +486,19 @@ export function registerDocumentToolsWrite(server: McpServer) {
           const pageData = await pageResponse.json();
           const firstPage = pageData.page || pageData;
 
+          const fallbackNote = usedFallback && ACCOUNTS.length > 1
+            ? `\n⚠️ Could not determine the workspace of the parent - created in the default workspace (${account.name}, team_id: ${account.teamId}).`
+            : '';
+          // The fallback note above already names the workspace, so only add the
+          // standard label when the account was resolved normally.
+          const workspaceLine = !usedFallback && ACCOUNTS.length > 1
+            ? `\nWorkspace: ${account.name} (team_id: ${account.teamId})`
+            : '';
+
           return {
             content: [{
               type: "text",
-              text: `✅ Successfully created new document "${name}" (doc_id: ${newDocId})\n\nDocument URL: ${generateDocumentUrl(newDocId)}\nFirst Page URL: ${generateDocumentUrl(newDocId, firstPage.id)}`
+              text: `✅ Successfully created new document "${name}" (doc_id: ${newDocId})${workspaceLine}\n\nDocument URL: ${generateDocumentUrl(newDocId, account.teamId)}\nFirst Page URL: ${generateDocumentUrl(newDocId, account.teamId, firstPage.id)}${fallbackNote}`
             }],
           };
         }
@@ -453,14 +514,17 @@ export function registerDocumentToolsWrite(server: McpServer) {
             pageRequestBody.parent_page_id = parent_page_id;
           }
 
-          const response = await fetch(`https://api.clickup.com/api/v3/workspaces/${CONFIG.teamId}/docs/${doc_id}/pages`, {
-            method: 'POST',
-            headers: {
-              Authorization: CONFIG.apiKey,
-              'Content-Type': 'application/json',
+          // JSON bodies are safe to retry across accounts, so this both resolves the
+          // owning account and performs the write in one call.
+          const response = await cuFetch(
+            (account) => `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pages`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(pageRequestBody),
             },
-            body: JSON.stringify(pageRequestBody),
-          });
+            `doc:${doc_id}`
+          );
 
           if (!response.ok) {
             const errorText = await response.text();
@@ -469,14 +533,16 @@ export function registerDocumentToolsWrite(server: McpServer) {
 
           const data = await response.json();
           const newPage = data.page || data;
+          const account = getRoute(`doc:${doc_id}`)!;
 
           const pageType = parent_page_id ? "sub-page" : "page";
           const parentInfo = parent_page_id ? ` under parent page ${parent_page_id}` : "";
+          const workspaceLine = ACCOUNTS.length > 1 ? `\nWorkspace: ${account.name} (team_id: ${account.teamId})` : '';
 
           return {
             content: [{
               type: "text",
-              text: `✅ Successfully created ${pageType} "${newPage.name}" (page_id: ${newPage.id})${parentInfo}\n\nPage URL: ${generateDocumentUrl(doc_id, newPage.id)}`
+              text: `✅ Successfully created ${pageType} "${newPage.name}" (page_id: ${newPage.id})${parentInfo}${workspaceLine}\n\nPage URL: ${generateDocumentUrl(doc_id, account.teamId, newPage.id)}`
             }],
           };
         }

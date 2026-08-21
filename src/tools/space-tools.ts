@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ContentBlock } from "../shared/types";
+import { ACCOUNTS } from "../shared/accounts";
 import { getSpaceSearchIndex, getSpaceContent, performMultiTermSearch, formatSpaceTree } from "../shared/utils";
 
 export function registerSpaceTools(server: McpServer) {
@@ -82,20 +83,24 @@ export function registerSpaceTools(server: McpServer) {
           // Detailed mode: create separate blocks for each space
           spacesWithContent.forEach(({ space, lists, folders, documents }) => {
             // Use shared tree formatting function
-            const spaceTreeText = formatSpaceTree(space, lists, folders, documents);
-            
+            const spaceTreeText = formatSpaceTree(space, lists, folders, documents, space._workspace.teamId);
+            const workspaceLabel = ACCOUNTS.length > 1
+              ? `[Workspace: ${space._workspace.name} (team_id: ${space._workspace.teamId})]\n`
+              : '';
+
             // Add the complete space as a single content block
             contentBlocks.push({
               type: "text" as const,
-              text: spaceTreeText
+              text: workspaceLabel + spaceTreeText
             });
           });
         } else {
           // Summary mode: create a single combined block with all spaces
           const allSpaceLines: string[] = [];
           spacesWithContent.forEach(({ space }) => {
+            const workspaceSuffix = ACCOUNTS.length > 1 ? ` [${space._workspace.name}]` : '';
             allSpaceLines.push(
-              `🏢 SPACE: ${space.name} (space_id: ${space.id}${space.private ? ', private' : ''}${space.archived ? ', archived' : ''})`
+              `🏢 SPACE: ${space.name} (space_id: ${space.id}${space.private ? ', private' : ''}${space.archived ? ', archived' : ''})${workspaceSuffix}`
             );
           });
 

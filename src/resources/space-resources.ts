@@ -1,4 +1,5 @@
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ACCOUNTS } from "../shared/accounts";
 import { getSpaceSearchIndex, getSpaceContent, formatSpaceTree } from "../shared/utils";
 
 /**
@@ -34,11 +35,15 @@ export function registerSpaceResources(server: McpServer) {
           // Filter out archived spaces for resource listing
           const activeSpaces = spaces.filter((space: any) => !space.archived);
 
+          // With several workspaces, space names can collide - disambiguate both the
+          // filename and the display title with the owning workspace.
+          const workspaceSuffix = (space: any) => ACCOUNTS.length > 1 ? ` (${space._workspace.name})` : '';
+
           return {
             resources: activeSpaces.map((space: any) => ({
               uri: `clickup://space/${space.id}`,
-              name: `${space.name} ClickUp Space.txt`,
-              title: `${space.name} ClickUp Space`,
+              name: `${space.name}${workspaceSuffix(space)} ClickUp Space.txt`,
+              title: `${space.name}${workspaceSuffix(space)} ClickUp Space`,
               mimeType: "text/plain"
             }))
           };
@@ -80,8 +85,11 @@ export function registerSpaceResources(server: McpServer) {
         }
 
         // Format the content using the shared tree formatting function
-        const treeContent = formatSpaceTree(space, lists, folders, documents);
-        
+        const treeContent = formatSpaceTree(space, lists, folders, documents, space._workspace.teamId);
+        const workspaceLabel = ACCOUNTS.length > 1
+          ? `[Workspace: ${space._workspace.name} (team_id: ${space._workspace.teamId})]\n`
+          : '';
+
         // Add resource metadata
         const metadata = [
           '\n---',
@@ -92,7 +100,7 @@ export function registerSpaceResources(server: McpServer) {
         return {
           contents: [{
             uri: uri.toString(),
-            text: treeContent + metadata,
+            text: workspaceLabel + treeContent + metadata,
           }]
         };
       } catch (error) {

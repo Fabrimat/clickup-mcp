@@ -22,6 +22,10 @@
       "env": {
         "CLICKUP_API_KEY": "${user_config.clickup_api_key}",
         "CLICKUP_TEAM_ID": "${user_config.clickup_team_id}",
+        "CLICKUP_API_KEY_2": "${user_config.clickup_api_key_2}",
+        "CLICKUP_TEAM_ID_2": "${user_config.clickup_team_id_2}",
+        "CLICKUP_ACCOUNT_NAME": "${user_config.clickup_account_name}",
+        "CLICKUP_ACCOUNT_NAME_2": "${user_config.clickup_account_name_2}",
         "CLICKUP_PRIMARY_LANGUAGE": "${user_config.clickup_primary_language}",
         "CLICKUP_COMMENT_EDIT_WINDOW_HOURS": "${user_config.clickup_comment_edit_window_hours}",
         "MAX_UPLOAD_SIZE_MB": "${user_config.max_upload_size_mb}"
@@ -96,10 +100,35 @@
       "sensitive": true
     },
     "clickup_team_id": {
-      "type": "string", 
+      "type": "string",
       "title": "ClickUp Team ID",
       "description": "Your ClickUp Team ID (the 7–10 digit number in the URL when in settings)",
       "required": true
+    },
+    "clickup_account_name": {
+      "type": "string",
+      "title": "Account Display Name (Account 1)",
+      "description": "Optional display name for the first account. Defaults to 'Workspace <team_id>' if not provided.",
+      "required": false
+    },
+    "clickup_api_key_2": {
+      "type": "string",
+      "title": "ClickUp API Key (Account 2)",
+      "description": "API key for a second ClickUp account. Add this along with CLICKUP_TEAM_ID_2 to enable multi-account support. More accounts can be added via environment variables (CLICKUP_API_KEY_3, CLICKUP_TEAM_ID_3, etc.) when running outside MCPB.",
+      "required": false,
+      "sensitive": true
+    },
+    "clickup_team_id_2": {
+      "type": "string",
+      "title": "ClickUp Team ID (Account 2)",
+      "description": "Team ID for the second ClickUp account. Both CLICKUP_API_KEY_2 and CLICKUP_TEAM_ID_2 are required to enable a second workspace.",
+      "required": false
+    },
+    "clickup_account_name_2": {
+      "type": "string",
+      "title": "Account Display Name (Account 2)",
+      "description": "Optional display name for the second account. Defaults to 'Workspace <team_id>' if not provided.",
+      "required": false
     },
     "clickup_primary_language": {
       "type": "string",

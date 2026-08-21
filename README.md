@@ -236,6 +236,47 @@ This MCP server can be configured using environment variables. In the desktop ex
 - `CLICKUP_PRIMARY_LANGUAGE`: (Optional) A hint for the primary language used in your ClickUp tasks (e.g., "de" for German, "en" for English). This helps the `searchTask` tool provide more tailored guidance in its description for multilingual searches.
 - `LANG`: (Optional) If `CLICKUP_PRIMARY_LANGUAGE` is not set, the MCP will check this standard environment variable (e.g., "en_US.UTF-8", "de_DE") as a fallback to infer the primary language.
 
+### Multiple Accounts / Workspaces
+
+The MCP supports managing multiple ClickUp accounts as separate workspaces. Each account routes transparently: resource lookups automatically find the owning workspace, while searches and listings aggregate results across all workspaces with workspace labels.
+
+**Configuration:**
+- **Account 1 (primary):** `CLICKUP_API_KEY` + `CLICKUP_TEAM_ID` (unchanged, backward compatible)
+- **Account 2+:** Add `CLICKUP_API_KEY_2` + `CLICKUP_TEAM_ID_2`, `CLICKUP_API_KEY_3` + `CLICKUP_TEAM_ID_3`, etc. (contiguous numbering; a gap stops the scan)
+- **Optional display names:** `CLICKUP_ACCOUNT_NAME` (defaults to `Workspace <team_id>`), `CLICKUP_ACCOUNT_NAME_2`, etc.
+- **Startup validation:** Missing a team ID or API key for a numbered account is a startup error.
+
+**Rate limits:** ClickUp allows 100 requests/minute per token, so each additional account brings its own rate-limit budget; multi-account mode does not share or consume account 1's limit.
+
+**Example with two accounts (Claude Desktop):**
+
+```json
+{
+  "mcpServers": {
+    "clickup": {
+      "command": "npx",
+      "args": [
+        "@hauptsache.net/clickup-mcp@latest"
+      ],
+      "env": {
+        "CLICKUP_API_KEY": "pk_account1_key",
+        "CLICKUP_TEAM_ID": "12345",
+        "CLICKUP_ACCOUNT_NAME": "Work Account",
+        "CLICKUP_API_KEY_2": "pk_account2_key",
+        "CLICKUP_TEAM_ID_2": "67890",
+        "CLICKUP_ACCOUNT_NAME_2": "Personal Account"
+      }
+    }
+  }
+}
+```
+
+**Tool behavior:**
+- `getTaskById`, `readDocument`, `getListInfo`: Transparently find the resource in its owning workspace
+- `searchTasks`, `searchSpaces`, `searchDocuments`: Aggregate results from all workspaces, each result labeled with the workspace name and team_id
+- `createTask`, `createDocumentOrPage`: Create in the specified list or space (the account is determined by the target resource)
+- Write operations (`updateTask`, `updateListInfo`, `addComment`, `createTimeEntry`, etc.) work on resources in their owning workspace
+
 ### Language-Aware Search Guidance
 
 The `searchTask` tool's description will dynamically adjust based on the detected primary language:

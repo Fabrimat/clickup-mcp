@@ -1,7 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { CONFIG } from "../shared/config";
+import { ACCOUNTS, ClickUpAccount, cuFetch, getRoute, registerRoute } from "../shared/accounts";
 import { getCurrentUser } from "../shared/utils";
+import { resolveTaskAccount } from "./task-tools";
 import {
   collectMarkdownImageSources,
   convertMarkdownToClickUpBlocks,
@@ -85,13 +87,14 @@ async function resolveImagesOrAbort(
 async function uploadImagesOrAbort(
   taskId: string,
   images: ResolvedMarkdownImage[],
+  account: ClickUpAccount,
   abortNotice: string
 ): Promise<UploadedMarkdownImage[]> {
   if (images.length === 0) {
     return [];
   }
 
-  const { uploaded, failure } = await uploadResolvedImages(taskId, images);
+  const { uploaded, failure } = await uploadResolvedImages(taskId, images, account);
   if (failure) {
     const lines = [
       `Uploading image "${failure.src}" failed, so ${abortNotice}:`,
@@ -141,7 +144,7 @@ const taskStartDateSchema = z.string().optional().describe("Optional start date 
 const taskTimeEstimateSchema = z.number().optional().describe("Optional time estimate in hours (will be converted to milliseconds)");
 const taskTagsSchema = z.array(z.string()).optional().describe("Optional array of tag names");
 
-export function registerTaskToolsWrite(server: McpServer, userData: any) {
+export function registerTaskToolsWrite(server: McpServer, accountUsers: { account: ClickUpAccount; user: any }[]) {
   server.tool(
     "addComment",
     (() => {
@@ -182,9 +185,12 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
         // attachment objects from the upload response, a bare URL renders as an
         // empty tile. Any image problem aborts BEFORE the comment is posted, so
         // the caller can fix the markdown and retry without creating duplicates.
+        // Resolving images needs no account, so a broken reference is caught before
+        // the (possibly probing, multi-account) task lookup below even happens.
         const abortNotice = "the comment was NOT posted";
         const { markdown, images } = await resolveImagesOrAbort(comment, abortNotice);
-        const uploaded = await uploadImagesOrAbort(task_id, images, abortNotice);
+        const account = await resolveTaskAccount(task_id);
+        const uploaded = await uploadImagesOrAbort(task_id, images, account, abortNotice);
 
         // Convert markdown to ClickUp formatted blocks
         const commentBlocks = convertMarkdownToClickUpBlocks(markdown, toAttachmentMap(uploaded));
@@ -197,7 +203,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
         const response = await fetch(`https://api.clickup.com/api/v2/task/${task_id}/comment`, {
           method: 'POST',
           headers: {
-            Authorization: CONFIG.apiKey,
+            Authorization: account.apiKey,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify(requestBody)
@@ -218,6 +224,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
                 `Comment added successfully!`,
                 `comment_id: ${commentData.id || 'N/A'}`,
                 `task_id: ${task_id}`,
+                ...(ACCOUNTS.length > 1 ? [`Workspace: ${account.name} (team_id: ${account.teamId})`] : []),
                 `comment: ${summarizeMarkdownForEcho(comment)}`,
                 `date: ${timestampToIso(commentData.date || Date.now())}`,
                 `user: ${commentData.user?.username || 'Current user'}`,
@@ -275,9 +282,13 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
     },
     async ({ task_id, comment_id, comment }) => {
       try {
+        // Resolve the task's owning account once - findTaskComment and getCurrentUser
+        // below both need to hit that same workspace.
+        const account = await resolveTaskAccount(task_id);
+
         const [existing, userData] = await Promise.all([
-          findTaskComment(task_id, comment_id),
-          getCurrentUser(),
+          findTaskComment(task_id, comment_id, account),
+          getCurrentUser(account),
         ]);
 
         assertCommentIsEditable(existing, userData.user.id);
@@ -288,7 +299,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
         // existing comment untouched.
         const abortNotice = "the comment was NOT changed";
         const { markdown, images } = await resolveImagesOrAbort(comment, abortNotice);
-        const uploaded = await uploadImagesOrAbort(task_id, images, abortNotice);
+        const uploaded = await uploadImagesOrAbort(task_id, images, account, abortNotice);
 
         const commentBlocks = convertMarkdownToClickUpBlocks(markdown, toAttachmentMap(uploaded));
 
@@ -297,7 +308,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
         const response = await fetch(`https://api.clickup.com/api/v2/comment/${comment_id}`, {
           method: 'PUT',
           headers: {
-            Authorization: CONFIG.apiKey,
+            Authorization: account.apiKey,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({ comment: commentBlocks })
@@ -316,6 +327,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
                 `Comment edited successfully!`,
                 `comment_id: ${comment_id}`,
                 `task_id: ${task_id}`,
+                ...(ACCOUNTS.length > 1 ? [`Workspace: ${account.name} (team_id: ${account.teamId})`] : []),
                 `task_url: https://app.clickup.com/t/${task_id}`,
                 `created: ${timestampToIso(existing.date)} (unchanged by the edit)`,
                 `previous_text: ${existing.comment_text || '(no plain text available)'}`,
@@ -374,7 +386,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
       time_estimate: taskTimeEstimateSchema,
       tags: taskTagsSchema.describe("Optional array of tag names (will replace existing tags)"),
       parent_task_id: z.string().optional().describe("Optional parent task ID to change parent/child relationships"),
-      assignees: z.array(z.string()).optional().describe(createAssigneeDescription(userData)),
+      assignees: z.array(z.string()).optional().describe(createAssigneeDescription(accountUsers)),
       waiting_on: z.array(z.string()).optional().describe("Optional array of task IDs that this task should wait on (will replace existing waiting_on relationships)"),
       blocking: z.array(z.string()).optional().describe("Optional array of task IDs that this task should block. Note: This creates dependencies FROM those tasks TO this task (those tasks will wait on this one)"),
       linked_tasks: z.array(z.string()).optional().describe("Optional array of task IDs to link as related tasks without blocking (will replace existing linked tasks)")
@@ -387,18 +399,29 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
     },
     async ({ task_id, name, append_description, status, priority, due_date, start_date, time_estimate, tags, parent_task_id, assignees, blocking, waiting_on, linked_tasks }) => {
       try {
-        const userData = await getCurrentUser();
-
-        // Get task details including current markdown description
-        const taskResponse = await fetch(`https://api.clickup.com/api/v2/task/${task_id}?include_markdown_description=true`, {
-          headers: { Authorization: CONFIG.apiKey },
-        });
+        // Get task details including current markdown description - this also tells
+        // us which account owns the task, so every subsequent call below reuses it
+        // instead of probing again.
+        const taskResponse = await cuFetch(
+          `https://api.clickup.com/api/v2/task/${task_id}?include_markdown_description=true`,
+          undefined,
+          `task:${task_id}`
+        );
 
         if (!taskResponse.ok) {
           throw new Error(`Error fetching task: ${taskResponse.status} ${taskResponse.statusText}`);
         }
 
         const taskData = await taskResponse.json();
+        const account = getRoute(`task:${task_id}`)!;
+        if (taskData.space?.id) {
+          registerRoute(`space:${taskData.space.id}`, account);
+        }
+        if (taskData.list?.id) {
+          registerRoute(`list:${taskData.list.id}`, account);
+        }
+
+        const userData = await getCurrentUser(account);
 
         // Resolve and upload description images FIRST - an image problem must
         // abort before dependencies, tags or the task itself are touched, so the
@@ -408,7 +431,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
         if (append_description) {
           const abortNotice = "the task was NOT updated";
           const prepared = await resolveImagesOrAbort(append_description, abortNotice);
-          uploadedImages = await uploadImagesOrAbort(task_id, prepared.images, abortNotice);
+          uploadedImages = await uploadImagesOrAbort(task_id, prepared.images, account, abortNotice);
           // Descriptions render plain markdown, so no image fragments are involved
           // here - the local paths are simply swapped for the CDN URLs.
           appendedDescription = rewriteMarkdownImageUrls(
@@ -423,7 +446,8 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
           const dependencyResults = await updateTaskDependencies(
             task_id,
             taskData,
-            { blocking, waiting_on, linked_tasks }
+            { blocking, waiting_on, linked_tasks },
+            account
           );
           dependencyUpdateResults = dependencyResults;
         }
@@ -443,7 +467,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
                 `https://api.clickup.com/api/v2/task/${task_id}/tag/${encodeURIComponent(tagName)}`,
                 {
                   method: 'POST',
-                  headers: { Authorization: CONFIG.apiKey }
+                  headers: { Authorization: account.apiKey }
                 }
               );
               if (!addTagResponse.ok) {
@@ -463,7 +487,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
                 `https://api.clickup.com/api/v2/task/${task_id}/tag/${encodeURIComponent(tagName)}`,
                 {
                   method: 'DELETE',
-                  headers: { Authorization: CONFIG.apiKey }
+                  headers: { Authorization: account.apiKey }
                 }
               );
               if (!removeTagResponse.ok) {
@@ -519,7 +543,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
           const updateResponse = await fetch(`https://api.clickup.com/api/v2/task/${task_id}`, {
             method: 'PUT',
             headers: {
-              Authorization: CONFIG.apiKey,
+              Authorization: account.apiKey,
               'Content-Type': 'application/json'
             },
             body: JSON.stringify(updateBody)
@@ -536,7 +560,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
         // If only tags or dependencies were updated, fetch the task again to get the updated state
         if ((tags !== undefined || blocking !== undefined || waiting_on !== undefined || linked_tasks !== undefined) && Object.keys(updateBody).length === 0) {
           const refreshResponse = await fetch(`https://api.clickup.com/api/v2/task/${task_id}`, {
-            headers: { Authorization: CONFIG.apiKey },
+            headers: { Authorization: account.apiKey },
           });
           if (refreshResponse.ok) {
             updatedTask = await refreshResponse.json();
@@ -545,7 +569,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
 
         const responseLines = formatTaskResponse(updatedTask, 'updated', {
           name, append_description, status, priority, due_date, start_date, time_estimate, tags, parent_task_id, assignees, blocking, waiting_on, linked_tasks
-        }, userData);
+        }, userData, account);
 
         // Add dependency update results if any
         if (dependencyUpdateResults.length > 0) {
@@ -616,7 +640,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
       time_estimate: taskTimeEstimateSchema,
       tags: taskTagsSchema,
       parent_task_id: z.string().optional().describe("Optional parent task ID to create this as a subtask"),
-      assignees: z.array(z.string()).optional().describe(createAssigneeDescription(userData))
+      assignees: z.array(z.string()).optional().describe(createAssigneeDescription(accountUsers))
     },
     {
       readOnlyHint: false,
@@ -629,13 +653,17 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
         // Resolve description images BEFORE creating the task: a broken reference
         // (missing file, dead URL, non-image) must not leave a half-finished task
         // behind. Uploading has to wait until the task exists, though - ClickUp
-        // attachments always belong to a task.
+        // attachments always belong to a task. Resolving images needs no account, so
+        // this also runs before the (possibly probing, multi-account) list lookup below.
         const { markdown: normalizedDescription, images } = await resolveImagesOrAbort(
           description,
           "the task was NOT created"
         );
 
-        const userData = await getCurrentUser();
+        // The list determines the account - every call below (task creation, tags,
+        // attachments, default assignee) has to use that same account.
+        const account = await resolveListAccount(list_id);
+        const userData = await getCurrentUser(account);
         const currentUserId = userData.user.id;
 
         const requestBody = buildTaskRequestBody({
@@ -650,7 +678,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
         const response = await fetch(`https://api.clickup.com/api/v2/list/${list_id}/task`, {
           method: 'POST',
           headers: {
-            Authorization: CONFIG.apiKey,
+            Authorization: account.apiKey,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify(requestBody)
@@ -674,7 +702,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
                 `https://api.clickup.com/api/v2/task/${createdTask.id}/tag/${encodeURIComponent(tagName)}`,
                 {
                   method: 'POST',
-                  headers: { Authorization: CONFIG.apiKey }
+                  headers: { Authorization: account.apiKey }
                 }
               );
               if (!addTagResponse.ok) {
@@ -694,7 +722,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
         // itself can still fail, and then the task already exists, so that is
         // reported as a warning instead of pretending the task was not created.
         const imageWarnings: string[] = [];
-        const { uploaded, failure: uploadFailure } = await uploadResolvedImages(createdTask.id, images);
+        const { uploaded, failure: uploadFailure } = await uploadResolvedImages(createdTask.id, images, account);
         if (uploadFailure) {
           console.error(`Failed to attach image "${uploadFailure.src}": ${uploadFailure.error}`);
           imageWarnings.push(
@@ -709,7 +737,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
             const descriptionResponse = await fetch(`https://api.clickup.com/api/v2/task/${createdTask.id}`, {
               method: 'PUT',
               headers: {
-                Authorization: CONFIG.apiKey,
+                Authorization: account.apiKey,
                 'Content-Type': 'application/json'
               },
               body: JSON.stringify({ markdown_description: rewritten })
@@ -726,7 +754,7 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
 
         const responseLines = formatTaskResponse(createdTask, 'created', {
           list_id, name, description, status, priority, due_date, start_date, time_estimate, tags, parent_task_id, assignees
-        }, userData);
+        }, userData, account);
 
         responseLines.push(...formatAttachedImages(uploaded));
         responseLines.push(...imageWarnings);
@@ -760,8 +788,49 @@ export function registerTaskToolsWrite(server: McpServer, userData: any) {
 
 // Write-specific utility functions
 
-function createAssigneeDescription(userData: any): string {
-  const user = userData.user;
+/**
+ * Resolve the account that owns a list, registering the route (and its space) as a
+ * side effect so later calls in the same flow skip the probe.
+ *
+ * With a single account this never touches the network - `getRoute` short-circuits to
+ * the only configured account. With several, and no route known yet, one GET on the
+ * list is enough to learn the owner.
+ */
+async function resolveListAccount(listId: string): Promise<ClickUpAccount> {
+  const cached = getRoute(`list:${listId}`);
+  if (cached) {
+    return cached;
+  }
+
+  const response = await cuFetch(
+    `https://api.clickup.com/api/v2/list/${listId}`,
+    undefined,
+    `list:${listId}`
+  );
+  if (!response.ok) {
+    throw new Error(`Error resolving list ${listId}: ${response.status} ${response.statusText}`);
+  }
+  const list = await response.json();
+  const account = getRoute(`list:${listId}`);
+  if (!account) {
+    throw new Error(`Could not determine the workspace of list ${listId}`);
+  }
+  if (list.space?.id) {
+    registerRoute(`space:${list.space.id}`, account);
+  }
+  return account;
+}
+
+/**
+ * Personalised for the common single-account setup; generic once several workspaces
+ * are configured, since the default assignee then depends on which workspace the
+ * target list/task belongs to - only known once the tool actually runs.
+ */
+function createAssigneeDescription(accountUsers: { account: ClickUpAccount; user: any }[]): string {
+  if (accountUsers.length > 1) {
+    return "Optional array of user IDs to assign to the task (defaults to the current user of the task's workspace)";
+  }
+  const user = accountUsers[0].user;
   return `Optional array of user IDs to assign to the task (defaults to current user: ${user.username} (${user.id}))`;
 }
 
@@ -810,6 +879,7 @@ const MAX_COMMENT_PAGES = 10;
 /** One page of task comments, newest first, 25 per page */
 async function fetchCommentPage(
   taskId: string,
+  account: ClickUpAccount,
   cursor?: CommentPageCursor
 ): Promise<ExistingComment[]> {
   // Note there is no `start_date` parameter - passing one is silently ignored.
@@ -820,7 +890,7 @@ async function fetchCommentPage(
 
   const response = await fetch(
     `https://api.clickup.com/api/v2/task/${taskId}/comment${query}`,
-    { headers: { Authorization: CONFIG.apiKey } }
+    { headers: { Authorization: account.apiKey } }
   );
 
   if (!response.ok) {
@@ -849,7 +919,7 @@ async function fetchCommentPage(
  * Note the list only contains top-level comments; replies inside a thread live
  * behind `/comment/{parent_id}/reply` and are therefore not editable here.
  */
-async function findTaskComment(taskId: string, commentId: string): Promise<ExistingComment> {
+async function findTaskComment(taskId: string, commentId: string, account: ClickUpAccount): Promise<ExistingComment> {
   const oldestEditableDate = Date.now() - CONFIG.commentEditWindowHours * 60 * 60 * 1000;
 
   let cursor: CommentPageCursor | undefined;
@@ -858,7 +928,7 @@ async function findTaskComment(taskId: string, commentId: string): Promise<Exist
   let sawThreadedReplies = false;
 
   while (pages < MAX_COMMENT_PAGES) {
-    const page = await fetchCommentPage(taskId, cursor);
+    const page = await fetchCommentPage(taskId, account, cursor);
     pages++;
     if (page.length === 0) {
       break;
@@ -1003,7 +1073,8 @@ async function updateTaskDependencies(
     blocking?: string[];
     waiting_on?: string[];
     linked_tasks?: string[];
-  }
+  },
+  account: ClickUpAccount
 ): Promise<string[]> {
   const errors: string[] = [];
   
@@ -1029,7 +1100,7 @@ async function updateTaskDependencies(
         url = `https://api.clickup.com/api/v2/task/${fromTaskId}/link/${toTaskId}`;
         options = {
           method: operation === 'add' ? 'POST' : 'DELETE',
-          headers: { Authorization: CONFIG.apiKey }
+          headers: { Authorization: account.apiKey }
         };
       } else {
         // Dependencies (blocking/waiting_on)
@@ -1038,7 +1109,7 @@ async function updateTaskDependencies(
           options = {
             method: 'POST',
             headers: {
-              Authorization: CONFIG.apiKey,
+              Authorization: account.apiKey,
               'Content-Type': 'application/json'
             },
             body: JSON.stringify({
@@ -1051,7 +1122,7 @@ async function updateTaskDependencies(
           url = `https://api.clickup.com/api/v2/task/${fromTaskId}/dependency?depends_on=${dependsOn}`;
           options = {
             method: 'DELETE',
-            headers: { Authorization: CONFIG.apiKey }
+            headers: { Authorization: account.apiKey }
           };
         }
       }
@@ -1114,10 +1185,11 @@ async function updateTaskDependencies(
   return errors;
 }
 
-function formatTaskResponse(task: any, operation: 'created' | 'updated', params: any, userData: any): string[] {
+function formatTaskResponse(task: any, operation: 'created' | 'updated', params: any, userData: any, account: ClickUpAccount): string[] {
   const responseLines = [
     `Task ${operation} successfully!`,
     `task_id: ${task.id}`,
+    ...(ACCOUNTS.length > 1 ? [`Workspace: ${account.name} (team_id: ${account.teamId})`] : []),
     `name: ${task.name}`,
     ...(operation === 'created' ? [`url: ${task.url}`] : []),
     `status: ${task.status?.status || 'Unknown'}`,

@@ -1,12 +1,13 @@
 import {McpServer} from "@modelcontextprotocol/sdk/server/mcp.js";
 import {z} from "zod";
 import {CONFIG} from "../shared/config";
+import {ClickUpAccount, cuFetch, getAccountForTeam, getRoute} from "../shared/accounts";
 import {isTaskId, getTaskSearchIndex, performMultiTermSearch} from "../shared/utils";
 import {generateTaskMetadata} from "./task-tools";
 
 const MAX_SEARCH_RESULTS = 50;
 
-export function registerSearchTools(server: McpServer, userData: any) {
+export function registerSearchTools(server: McpServer, accountUsers: { account: ClickUpAccount; user: any }[]) {
   // Dynamically construct the searchTasks description
   const searchTasksDescriptionBase = [
     "Searches tasks (sometimes called Tickets or Cards) by name, content, assignees, and ID with fuzzy matching and support for multiple search terms (OR logic).",
@@ -21,6 +22,13 @@ export function registerSearchTools(server: McpServer, userData: any) {
   searchTasksDescriptionBase.push("Always reference tasks by their URLs when discussing search results or suggesting actions.");
   searchTasksDescriptionBase.push("You'll get a rough overview of the tasks that match the search terms, sorted by relevance.");
   searchTasksDescriptionBase.push("Always use getTaskById to get more specific information if a task is relevant, and always share the task URL.");
+
+  // Personalised for the common single-account setup; generic once several
+  // workspaces are configured, since "the current user" then means a different
+  // person per workspace and results are merged across all of them.
+  const assignedToMeDescription = accountUsers.length > 1
+    ? "Filter for tasks assigned to the current user, resolved separately in each configured workspace"
+    : `Filter for tasks assigned to the current user (${accountUsers[0].user.username} (${accountUsers[0].user.id}))`;
 
   server.tool(
     "searchTasks",
@@ -51,16 +59,22 @@ export function registerSearchTools(server: McpServer, userData: any) {
       assigned_to_me: z
         .boolean()
         .optional()
-        .describe(`Filter for tasks assigned to the current user (${userData.user.username} (${userData.user.id}))`),
+        .describe(assignedToMeDescription),
+      team_id: z
+        .string()
+        .optional()
+        .describe("Optional team_id to filter merged results down to a single workspace - only useful when multiple ClickUp accounts/workspaces are configured"),
     },
     {
       readOnlyHint: true
     },
-    async ({terms, list_ids, space_ids, only_todo, status, assigned_to_me}) => {
-      // Get current user ID if filtering by assigned_to_me
-      const assignees = assigned_to_me ? [userData.user.id as string] : [];
+    async ({terms, list_ids, space_ids, only_todo, status, assigned_to_me, team_id}) => {
+      // Fail fast on a typo'd team_id instead of silently filtering everything out below.
+      if (team_id) {
+        getAccountForTeam(team_id);
+      }
 
-      const searchIndex = await getTaskSearchIndex(space_ids, list_ids, assignees);
+      const searchIndex = await getTaskSearchIndex(space_ids, list_ids, undefined, assigned_to_me);
       if (!searchIndex) {
         return {
           content: [
@@ -72,9 +86,14 @@ export function registerSearchTools(server: McpServer, userData: any) {
         };
       }
 
+      // Cheap post-filter down to a single workspace - the index already merged every
+      // configured account, so no extra API call is needed here.
+      const filterByTeam = (tasks: any[]) =>
+        team_id ? tasks.filter((task: any) => task._workspace?.teamId === team_id) : tasks;
+
       // Early return for no search terms
       if (!terms || terms.length === 0) {
-        let allTasks = (searchIndex as any)._docs || [];
+        let allTasks = filterByTeam((searchIndex as any)._docs || []);
 
         // Apply status filtering
         if (status && status.length > 0) {
@@ -131,13 +150,18 @@ export function registerSearchTools(server: McpServer, userData: any) {
         console.error(`Attempting direct fetch for task IDs: ${taskIdsToFetchDirectly.join(', ')}`);
         const directFetchPromises = taskIdsToFetchDirectly.map(async (id) => {
           try {
-            const response = await fetch(
+            const response = await cuFetch(
               `https://api.clickup.com/api/v2/task/${id}`,
-              {headers: {Authorization: CONFIG.apiKey}}
+              undefined,
+              `task:${id}`
             );
             if (response.ok) {
               const task = await response.json();
               if (task && typeof task.id === 'string') {
+                const account = getRoute(`task:${id}`);
+                if (account) {
+                  task._workspace = { teamId: account.teamId, name: account.name };
+                }
                 const existing = uniqueResults.get(task.id);
                 if (!existing || 0 < existing.score) {
                   uniqueResults.set(task.id, {item: task, score: 0});
@@ -154,9 +178,9 @@ export function registerSearchTools(server: McpServer, userData: any) {
         await Promise.all(directFetchPromises);
       }
 
-      let resultTasks = Array.from(uniqueResults.values())
+      let resultTasks = filterByTeam(Array.from(uniqueResults.values())
         .sort((a, b) => a.score - b.score)
-        .map(entry => entry.item);
+        .map(entry => entry.item));
 
       // Apply status filtering
       if (status && status.length > 0) {

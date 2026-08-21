@@ -84,7 +84,7 @@ test("editComment PUTs formatted blocks for a recent own comment", async (t) => 
     });
 
   const tools: Record<string, any> = {};
-  registerTaskToolsWrite(makeServerStub(tools), { user: { username: "me", id: 42 } });
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
 
   const result = await tools.editComment({
     task_id: "task123",
@@ -130,7 +130,7 @@ test("editComment pages past the newest 25 comments to find the target", async (
     });
 
   const tools: Record<string, any> = {};
-  registerTaskToolsWrite(makeServerStub(tools), { user: { username: "me", id: 42 } });
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
 
   const result = await tools.editComment({
     task_id: "task123",
@@ -161,7 +161,7 @@ test("editComment stops paging once a page ends outside the edit window", async 
   ]);
 
   const tools: Record<string, any> = {};
-  registerTaskToolsWrite(makeServerStub(tools), { user: { username: "me", id: 42 } });
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
 
   const result = await tools.editComment({
     task_id: "task123",
@@ -189,7 +189,7 @@ test("editComment refuses comments outside the edit window", async (t) => {
   // No PUT is intercepted: reaching the API at all would fail the test
 
   const tools: Record<string, any> = {};
-  registerTaskToolsWrite(makeServerStub(tools), { user: { username: "me", id: 42 } });
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
 
   const result = await tools.editComment({
     task_id: "task123",
@@ -216,7 +216,7 @@ test("editComment refuses comments written by someone else", async (t) => {
   ]);
 
   const tools: Record<string, any> = {};
-  registerTaskToolsWrite(makeServerStub(tools), { user: { username: "me", id: 42 } });
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
 
   const result = await tools.editComment({
     task_id: "task123",
@@ -242,7 +242,7 @@ test("editComment reports an unknown comment id and hints at threaded replies", 
   const { mockAgent } = setupClient([ownComment({ id: "other", reply_count: 3 })], []);
 
   const tools: Record<string, any> = {};
-  registerTaskToolsWrite(makeServerStub(tools), { user: { username: "me", id: 42 } });
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
 
   const result = await tools.editComment({
     task_id: "task123",
@@ -269,7 +269,7 @@ test("editComment keeps the old comment when an image is broken", async (t) => {
   // Neither an attachment upload nor the PUT is intercepted
 
   const tools: Record<string, any> = {};
-  registerTaskToolsWrite(makeServerStub(tools), { user: { username: "me", id: 42 } });
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
 
   const result = await tools.editComment({
     task_id: "task123",

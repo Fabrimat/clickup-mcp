@@ -51,7 +51,7 @@ test('getTaskById makes correct API calls', async (t) => {
     }
   } as any;
 
-  registerTaskToolsRead(serverStub, { user: { username: 'me', id: 'u1' } });
+  registerTaskToolsRead(serverStub, [{ user: { username: 'me', id: 'u1' } }] as any);
 
   const result = await tools.getTaskById({ id: 'task123' });
   assert.ok(result.content.some((block: any) =>
@@ -59,6 +59,39 @@ test('getTaskById makes correct API calls', async (t) => {
   ));
 
   (mockAgent as any).assertNoPendingInterceptors();
+  await mockAgent.close();
+  t.mock.timers.reset();
+});
+
+test('getTaskById surfaces a 404 as an error instead of crashing', async (t) => {
+  t.mock.timers.enable();
+  process.env.CLICKUP_API_KEY = 'test-key';
+  process.env.CLICKUP_TEAM_ID = 'team1';
+
+  const { registerTaskToolsRead } = await import('../tools/task-tools');
+
+  const mockAgent = new MockAgent();
+  mockAgent.disableNetConnect();
+  setGlobalDispatcher(mockAgent);
+  const client = mockAgent.get('https://api.clickup.com');
+
+  client.intercept({ path: /\/api\/v2\/task\/nope123.*/, method: 'GET' })
+    .reply(404, { err: 'Task not found' });
+
+  const tools: Record<string, any> = {};
+  const serverStub = {
+    tool: (name: string, _desc: string, _schema: any, _opts: any, handler: any) => {
+      tools[name] = handler;
+    }
+  } as any;
+
+  registerTaskToolsRead(serverStub, [{ user: { username: 'me', id: 'u1' } }] as any);
+
+  await assert.rejects(
+    () => tools.getTaskById({ id: 'nope123' }),
+    /Error fetching task nope123: 404/
+  );
+
   await mockAgent.close();
   t.mock.timers.reset();
 });

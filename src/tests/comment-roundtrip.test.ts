@@ -79,7 +79,7 @@ test("a comment read back as markdown keeps its image when passed to editComment
       tools[name] = handler;
     },
   } as any;
-  registerTaskToolsWrite(serverStub, { user: { username: "me", id: 42 } });
+  registerTaskToolsWrite(serverStub, [{ user: { username: "me", id: 42 } }] as any);
 
   const result = await tools.editComment({
     task_id: "task123",

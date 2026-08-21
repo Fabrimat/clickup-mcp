@@ -43,7 +43,7 @@ test("updateTask updates name and description", async (t) => {
     },
   } as any;
 
-  registerTaskToolsWrite(serverStub, { user: { username: "me", id: "u1" } });
+  registerTaskToolsWrite(serverStub, [{ user: { username: "me", id: "u1" } }] as any);
 
   const result = await tools.updateTask({ task_id: "task123", name: "New Name", append_description: "More details" });
 

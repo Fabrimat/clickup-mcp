@@ -54,7 +54,7 @@ async function setupHarness(): Promise<Harness> {
     },
   } as any;
 
-  registerTaskToolsWrite(serverStub, { user: { username: "me", id: "u1" } });
+  registerTaskToolsWrite(serverStub, [{ user: { username: "me", id: "u1" } }] as any);
 
   return {
     tools,
