@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Per-token rate limit isolation: Each account has its own 100 requests/minute budget; multi-account does not consume account 1's limit
 - `prepare` script so the fork can be run directly from GitHub (`npx -y github:Fabrimat/clickup-mcp`)
 - README: installation from this fork and self-hosted VPS setup over SSH (single install shared by every PC)
+- **Streamable HTTP transport** for self-hosting on a VPS reachable over Tailscale, as an alternative to the SSH-based stdio setup. Set `CLICKUP_MCP_TRANSPORT=http` to switch from the default `stdio` transport; unset or `stdio` keeps today's behavior byte-identical.
+  - New env vars: `CLICKUP_MCP_TRANSPORT` (`stdio` default | `http`), `CLICKUP_MCP_PORT` (default `3231`), `CLICKUP_MCP_BIND` (default `127.0.0.1` - set to your Tailscale IP), `CLICKUP_MCP_AUTH_TOKEN` (required in http mode, min 16 chars - the server refuses to start without it)
+  - Single static bearer token guards every request (timing-safe comparison), checked before the session map is even touched - this MCP stays single-user, the token is the only auth layer
+  - One `McpServer` per session per the SDK's stateful Streamable HTTP pattern (`initialize` creates a session id; subsequent `POST`/`GET`/`DELETE` route by `mcp-session-id`); the expensive startup data (per-account user lookup, space index) is still fetched once at boot and shared across sessions
+  - README documents the HTTP-over-Tailscale variant: `.env` example, a minimal systemd unit, and client config for both Claude Code (`claude mcp add --transport http`) and Claude Desktop (via the `mcp-remote` shim, since Desktop's stdio config has no native header support)
 
 ## [1.7.2] - 2026-08-17
 

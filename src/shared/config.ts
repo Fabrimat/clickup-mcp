@@ -58,6 +58,38 @@ if (rawMode === 'read-minimal' || rawMode === 'read') {
   console.error(`Invalid CLICKUP_MCP_MODE "${rawMode}". Using default "write". Valid options: read-minimal, read, write`);
 }
 
+// MCP Transport configuration - stdio (default) is what every existing client uses;
+// http is opt-in for self-hosting behind a bearer token (see readAuthToken below).
+export type McpTransport = 'stdio' | 'http';
+const rawTransport = readOptionalEnv("CLICKUP_MCP_TRANSPORT")?.toLowerCase();
+let mcpTransport: McpTransport = 'stdio';
+
+if (rawTransport === 'http') {
+  mcpTransport = 'http';
+} else if (rawTransport && rawTransport !== 'stdio') {
+  console.error(`Invalid CLICKUP_MCP_TRANSPORT "${rawTransport}". Using default "stdio". Valid options: stdio, http`);
+}
+
+/**
+ * The bearer token is the only auth layer in front of the http transport, so unlike
+ * every other setting here it must never fall back to a default: missing or short
+ * means "refuse to start", not "start unprotected". stdio mode never touches this,
+ * so a token typo there must not fail servers that never asked for http.
+ */
+function readAuthToken(transport: McpTransport): string | undefined {
+  const token = readOptionalEnv("CLICKUP_MCP_AUTH_TOKEN");
+  if (transport !== 'http') {
+    return token;
+  }
+  if (!token || token.length < 16) {
+    throw new Error(
+      'CLICKUP_MCP_AUTH_TOKEN is required and must be at least 16 characters when CLICKUP_MCP_TRANSPORT=http. ' +
+      'Generate one with `openssl rand -hex 32` and keep it secret - it is the only thing guarding this MCP over the network.'
+    );
+  }
+  return token;
+}
+
 /**
  * Numeric settings are exposed as optional MCPB user_config fields, so their env
  * values can arrive blank or - if the host does not substitute an unset optional
@@ -118,4 +150,14 @@ export const CONFIG = {
   }),
   primaryLanguageHint: detectedLanguageHint, // Store the cleaned code directly
   mode: mcpMode,
+  transport: mcpTransport,
+  // Only meaningful when transport is "http".
+  // min 0 (not 1) on purpose: port 0 is the standard way to ask the OS for a free
+  // ephemeral port, which the test suite relies on to avoid a fixed port collision.
+  httpPort: parseNumericEnv("CLICKUP_MCP_PORT", 3231, {
+    min: 0,
+    expectation: "Expected a non-negative port number (0 picks a free port).",
+  }),
+  httpBind: readOptionalEnv("CLICKUP_MCP_BIND") || "127.0.0.1",
+  httpAuthToken: readAuthToken(mcpTransport),
 };

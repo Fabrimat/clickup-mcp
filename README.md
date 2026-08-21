@@ -242,6 +242,65 @@ CLICKUP_ACCOUNT_NAME_2=Personal Account
 
 > ⚠️ Don't expose the server over plain HTTP with a stdio-to-HTTP gateway unless you put real authentication in front of it: anyone who can reach the port could act on ClickUp with your API keys.
 
+### Option 4b: HTTP transport over Tailscale
+
+The SSH setup above is the zero-open-port option (nothing ever listens on a network port). If your clients are already on the same [Tailscale](https://tailscale.com) network as the VPS, you can instead run this MCP as a real HTTP server bound to the VPS's Tailscale IP, guarded by a single static bearer token. This MCP remains a single-user tool: the token is the *only* auth layer, so bind to the Tailscale IP (not `0.0.0.0`) so nothing is reachable outside your tailnet, and treat the token like a password.
+
+**On the VPS**, add to `/opt/clickup-mcp/.env` (in addition to the `CLICKUP_API_KEY`/`CLICKUP_TEAM_ID` lines from above):
+
+```env
+CLICKUP_MCP_TRANSPORT=http
+CLICKUP_MCP_PORT=3231
+CLICKUP_MCP_BIND=100.x.y.z
+CLICKUP_MCP_AUTH_TOKEN=replace-with-output-of-openssl-rand-hex-32
+```
+
+Generate the token with `openssl rand -hex 32`. `CLICKUP_MCP_BIND` is the VPS's own Tailscale IP (find it with `tailscale ip -4`).
+
+Run it with a minimal systemd unit, `/etc/systemd/system/clickup-mcp.service`:
+
+```ini
+[Unit]
+Description=ClickUp MCP (HTTP transport)
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/clickup-mcp
+ExecStart=/usr/bin/node -r dotenv/config dist/index.js
+Restart=on-failure
+User=clickup-mcp
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl enable --now clickup-mcp
+```
+
+**On each PC**, point the client at `http://<tailscale-ip>:3231/mcp` with the bearer token in the `Authorization` header.
+
+Claude Code:
+
+```bash
+claude mcp add --transport http clickup http://100.x.y.z:3231/mcp --header "Authorization: Bearer <token>"
+```
+
+Claude Desktop has no native way to send a header for an HTTP MCP server, so go through the [`mcp-remote`](https://www.npmjs.com/package/mcp-remote) shim instead:
+
+```json
+{
+  "mcpServers": {
+    "clickup": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "http://100.x.y.z:3231/mcp", "--header", "Authorization: Bearer <token>"]
+    }
+  }
+}
+```
+
+**Updating:** same as the SSH variant - `git pull && npm install && npm run build` on the VPS, then `sudo systemctl restart clickup-mcp`.
+
 ## MCP Modes & Available Tools
 
 The ClickUp MCP supports three operational modes to balance functionality, security, and performance:
@@ -301,6 +360,10 @@ This MCP server can be configured using environment variables. In the desktop ex
 - `CLICKUP_COMMENT_EDIT_WINDOW_HOURS`: (Optional) How long after creation `editComment` may still rewrite a comment. Defaults to 24. Set to `0` to disable comment editing entirely.
 - `CLICKUP_PRIMARY_LANGUAGE`: (Optional) A hint for the primary language used in your ClickUp tasks (e.g., "de" for German, "en" for English). This helps the `searchTask` tool provide more tailored guidance in its description for multilingual searches.
 - `LANG`: (Optional) If `CLICKUP_PRIMARY_LANGUAGE` is not set, the MCP will check this standard environment variable (e.g., "en_US.UTF-8", "de_DE") as a fallback to infer the primary language.
+- `CLICKUP_MCP_TRANSPORT`: (Optional) `stdio` (default) or `http`. See [Option 4b: HTTP over Tailscale](#option-4b-http-transport-over-tailscale) below.
+- `CLICKUP_MCP_PORT`: (Optional, http transport only) Port to listen on. Defaults to `3231`.
+- `CLICKUP_MCP_BIND`: (Optional, http transport only) Bind address. Defaults to `127.0.0.1`. Set this to your Tailscale IP (e.g. `100.x.y.z`) to make the server reachable over your tailnet; `0.0.0.0` binds to every interface, including the public internet if the host has one - at your own risk.
+- `CLICKUP_MCP_AUTH_TOKEN`: (Required when `CLICKUP_MCP_TRANSPORT=http`) A static bearer token guarding every request. There is no other auth layer, so treat it like a password. Generate one with `openssl rand -hex 32`. Must be at least 16 characters; the server refuses to start otherwise.
 
 ### Multiple Accounts / Workspaces
 
