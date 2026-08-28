@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Single static bearer token guards every request (timing-safe comparison), checked before the session map is even touched - this MCP stays single-user, the token is the only auth layer
   - One `McpServer` per session per the SDK's stateful Streamable HTTP pattern (`initialize` creates a session id; subsequent `POST`/`GET`/`DELETE` route by `mcp-session-id`); the expensive startup data (per-account user lookup, space index) is still fetched once at boot and shared across sessions
   - README documents the HTTP-over-Tailscale variant: `.env` example, a minimal systemd unit, and client config for both Claude Code (`claude mcp add --transport http`) and Claude Desktop (via the `mcp-remote` shim, since Desktop's stdio config has no native header support)
+- **Docker & container deployment** - Package the server in a containerized image for simplified deployment and portability
+  - `Dockerfile` (multi-stage Node 22 Alpine base), `.dockerignore`, and `docker-compose.yml` for quick local or VPS deployment
+  - `.env.example` template for container credentials (`CLICKUP_API_KEY`, `CLICKUP_TEAM_ID`, `CLICKUP_MCP_AUTH_TOKEN`)
+  - `captain-definition` support for direct CapRover deployments
+  - Container bakes in `CLICKUP_MCP_TRANSPORT=http`, `CLICKUP_MCP_BIND=0.0.0.0`, and `CLICKUP_MCP_PORT=3231` defaults
+  - README documents Docker Compose quickstart and CapRover deployment (Container HTTP Port 3231, HTTPS enforcement, public-internet security warning, instance count and proxy_read_timeout notes)
+- **Unauthenticated `/health` endpoint** - Returns 200 without a bearer token, used by the container's `HEALTHCHECK` and handy for confirming TLS/proxy routing before testing with real requests
 
 ## [1.7.2] - 2026-08-17
 

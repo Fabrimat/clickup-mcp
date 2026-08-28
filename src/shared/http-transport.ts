@@ -67,6 +67,14 @@ export function startHttpTransport(createServer: () => McpServer): Promise<Serve
   const transports = new Map<string, StreamableHTTPServerTransport>();
 
   const httpServer = createHttpServer(async (req, res) => {
+    // Unauthenticated by design: container/orchestrator health probes and reverse-proxy
+    // routing checks have no bearer token to send. Response leaks nothing beyond liveness.
+    if (req.url === "/health" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+
     if (req.url !== MCP_PATH) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Not found" }));
@@ -86,7 +94,11 @@ export function startHttpTransport(createServer: () => McpServer): Promise<Serve
       if (sessionId) {
         const transport = transports.get(sessionId);
         if (!transport) {
-          sendJsonRpcError(res, 400, "Bad Request: unknown or expired session id");
+          // 404, per the MCP spec, for an unknown/terminated session - clients (the TS SDK
+          // client, mcp-remote) only auto-reinitialize on 404, not 400. A container restart
+          // or redeploy wipes this in-memory session map, so this must stay transparent to
+          // the client rather than surface as a hard error.
+          sendJsonRpcError(res, 404, "Not Found: unknown or expired session id");
           return;
         }
         const body = req.method === "POST" ? await readJsonBody(req) : undefined;
@@ -108,6 +120,12 @@ export function startHttpTransport(createServer: () => McpServer): Promise<Serve
 
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
+        // This server never sends unsolicited notifications, and (in SDK 1.15.1) a
+        // POST-initiated SSE stream carries exactly one event before it ends anyway - so
+        // the stream buys nothing here, while plain JSON responses are far friendlier to
+        // reverse proxies (e.g. CapRover's Nginx) in front of this container. Streamable
+        // HTTP clients already advertise both Accept types and must handle either.
+        enableJsonResponse: true,
         onsessioninitialized: (id) => {
           transports.set(id, transport);
         },
@@ -132,6 +150,9 @@ export function startHttpTransport(createServer: () => McpServer): Promise<Serve
   const shutdown = () => {
     console.error("Shutting down ClickUp MCP HTTP transport...");
     httpServer.close();
+    // close() only stops accepting new connections; idle keep-alive sockets stay open and
+    // would otherwise hold SIGTERM until Docker's 10s SIGKILL on every redeploy/`down`.
+    httpServer.closeIdleConnections();
     transports.forEach((transport) => {
       transport.close().catch(() => {});
     });

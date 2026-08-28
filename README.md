@@ -301,6 +301,53 @@ Claude Desktop has no native way to send a header for an HTTP MCP server, so go 
 
 **Updating:** same as the SSH variant - `git pull && npm install && npm run build` on the VPS, then `sudo systemctl restart clickup-mcp`.
 
+### Option 4c: Docker (Compose or CapRover)
+
+**Docker Compose**
+
+Copy the example env file and fill in your credentials:
+
+```bash
+cp .env.example .env      # then edit with CLICKUP_API_KEY, CLICKUP_TEAM_ID, CLICKUP_MCP_AUTH_TOKEN
+docker compose up -d
+```
+
+Generate the auth token with `openssl rand -hex 32`. The image already bakes in `CLICKUP_MCP_TRANSPORT=http`, `CLICKUP_MCP_BIND=0.0.0.0`, and `CLICKUP_MCP_PORT=3231`, so `.env` only needs the three credentials.
+
+**Why `0.0.0.0` in a container:** Inside the container, `0.0.0.0` means "listen on all interfaces"; the published port mapping (`-p` or `docker-compose.yml`) is the trust boundary. The container itself listens on all IPs *inside* the isolated container network, and the published mapping exposes only the port you choose to the outside. This is the standard Docker pattern.
+
+By default, `docker-compose.yml` publishes on `127.0.0.1:3231` (localhost only). To reach the server from other machines:
+- **On a Tailscale network:** Change the published address to your host's Tailscale IP (e.g. `100.x.y.z:3231:3231`) — same as Option 4b.
+- **Expose broadly (use with caution):** Change to `3231:3231` (all interfaces), but only if you understand the security implications and use a strong `CLICKUP_MCP_AUTH_TOKEN`.
+
+**Docker Compose client setup:** Point at `http://<host>:3231/mcp` with the bearer token in the `Authorization` header. See [Option 4b](#option-4b-http-transport-over-tailscale) for client configuration (Claude Code and Claude Desktop via `mcp-remote`).
+
+**Updating:** `git pull && docker compose up -d --build`.
+
+**CapRover**
+
+`captain-definition` sits at the repo root, so `caprover deploy` (or a GitHub/webhook integration) builds the `Dockerfile` as-is.
+
+In the CapRover app config:
+- Set **Container HTTP Port** to `3231` — CapRover defaults to `80`, but the image listens on `3231`.
+- Add environment variables: `CLICKUP_API_KEY`, `CLICKUP_TEAM_ID`, `CLICKUP_MCP_AUTH_TOKEN`. Transport, bind, and port are already baked into the image.
+- Enable HTTPS and **Force HTTPS** — CapRover apps are on the public internet by default.
+- Keep the app at **1 instance** — MCP sessions are held in-process, and CapRover round-robins across replicas with no session stickiness, so scaling past one breaks sessions mid-conversation.
+
+⚠️ **Security warning for CapRover:** Unlike the Tailscale setup (bound to your private network), a CapRover app is reachable from anywhere. The single bearer token is your only auth layer. Use a full 32-byte random token, force HTTPS, and consider adding CapRover's built-in basic-auth or IP restrictions on top for defense in depth.
+
+**CapRover client setup:** Point at `https://<app-name>.<your-root-domain>/mcp` with the bearer token in the `Authorization` header (same header format as Compose). CapRover's Nginx proxies port 3231 internally; clients connect over HTTPS on 443.
+
+**Slow first call note:** CapRover's Nginx defaults to a 60s `proxy_read_timeout`. A slow first call — building the search index on a large workspace — can exceed that and come back as a 504. If you hit it, raise `proxy_read_timeout` in the app's Nginx configuration.
+
+**Health check**
+
+`GET /health` returns `200` with no token required — used by the image's `HEALTHCHECK` and handy for confirming TLS/proxy routing works before involving the token:
+
+```bash
+curl https://your-app.example.com/health
+```
+
 ## MCP Modes & Available Tools
 
 The ClickUp MCP supports three operational modes to balance functionality, security, and performance:

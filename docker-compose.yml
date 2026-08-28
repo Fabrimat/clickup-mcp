@@ -1,0 +1,10 @@
+services:
+  clickup-mcp:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    # Publish only to localhost by default. Alternatives:
+    #   "100.x.y.z:3231:3231"  - bind to a Tailscale interface only
+    #   "3231:3231"            - expose on every interface (bearer token is the only auth)
+    ports:
+      - "127.0.0.1:3231:3231"

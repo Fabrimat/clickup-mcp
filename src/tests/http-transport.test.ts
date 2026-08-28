@@ -109,7 +109,20 @@ test("http transport rejects an unknown session id without creating one", async 
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
     });
-    assert.equal(response.status, 400);
+    // 404, not 400: per the MCP spec, clients auto-reinitialize on 404 for an
+    // unknown/terminated session (see http-transport.ts).
+    assert.equal(response.status, 404);
+  } finally {
+    httpServer.close();
+  }
+});
+
+test("http transport serves /health without an Authorization header", async () => {
+  const { httpServer, url } = await startTestServer();
+  try {
+    const response = await fetch(url.replace("/mcp", "/health"));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: "ok" });
   } finally {
     httpServer.close();
   }
