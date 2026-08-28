@@ -3,8 +3,11 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
-    # Publish only to localhost by default. Alternatives:
-    #   "100.x.y.z:3231:3231"  - bind to a Tailscale interface only
-    #   "3231:3231"            - expose on every interface (bearer token is the only auth)
+    # Host address the port is published on. Defaults to localhost; set
+    # CLICKUP_MCP_PUBLISH_ADDR in .env to a Tailscale IP (100.x.y.z) to reach it from
+    # your tailnet only, or to 0.0.0.0 for every interface - the bearer token is then
+    # the only auth layer.
+    # The app always binds 0.0.0.0 *inside* the container: the container has no
+    # tailscale0 interface, so this mapping is the real network boundary.
     ports:
-      - "127.0.0.1:3231:3231"
+      - "${CLICKUP_MCP_PUBLISH_ADDR:-127.0.0.1}:3231:3231"

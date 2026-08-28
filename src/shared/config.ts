@@ -59,7 +59,7 @@ if (rawMode === 'read-minimal' || rawMode === 'read') {
 }
 
 // MCP Transport configuration - stdio (default) is what every existing client uses;
-// http is opt-in for self-hosting behind a bearer token (see readAuthToken below).
+// http is opt-in for self-hosting behind a bearer token (see readAuthTokens below).
 export type McpTransport = 'stdio' | 'http';
 const rawTransport = readOptionalEnv("CLICKUP_MCP_TRANSPORT")?.toLowerCase();
 let mcpTransport: McpTransport = 'stdio';
@@ -71,23 +71,43 @@ if (rawTransport === 'http') {
 }
 
 /**
- * The bearer token is the only auth layer in front of the http transport, so unlike
- * every other setting here it must never fall back to a default: missing or short
- * means "refuse to start", not "start unprotected". stdio mode never touches this,
+ * The bearer tokens are the only auth layer in front of the http transport, so unlike
+ * every other setting here they must never fall back to a default: missing or short
+ * means "refuse to start", not "start unprotected". stdio mode never touches these,
  * so a token typo there must not fail servers that never asked for http.
+ *
+ * One token per client device - CLICKUP_MCP_AUTH_TOKEN, then _2, _3, ... using the same
+ * contiguous numbering as the account vars. Any of them authenticates; the point is
+ * revocation, so losing a machine costs one deleted line and a restart instead of
+ * rotating the token on every client.
  */
-function readAuthToken(transport: McpTransport): string | undefined {
-  const token = readOptionalEnv("CLICKUP_MCP_AUTH_TOKEN");
-  if (transport !== 'http') {
-    return token;
+function readAuthTokens(transport: McpTransport): string[] {
+  const tokens: string[] = [];
+
+  for (let index = 1; ; index++) {
+    const suffix = index === 1 ? "" : `_${index}`;
+    const name = `CLICKUP_MCP_AUTH_TOKEN${suffix}`;
+    const token = readOptionalEnv(name);
+    if (!token) {
+      break;
+    }
+    if (transport === 'http' && token.length < 16) {
+      throw new Error(
+        `${name} must be at least 16 characters when CLICKUP_MCP_TRANSPORT=http. ` +
+        'Generate one with `openssl rand -hex 32` and keep it secret - these tokens are the only thing guarding this MCP over the network.'
+      );
+    }
+    tokens.push(token);
   }
-  if (!token || token.length < 16) {
+
+  if (transport === 'http' && tokens.length === 0) {
     throw new Error(
       'CLICKUP_MCP_AUTH_TOKEN is required and must be at least 16 characters when CLICKUP_MCP_TRANSPORT=http. ' +
       'Generate one with `openssl rand -hex 32` and keep it secret - it is the only thing guarding this MCP over the network.'
     );
   }
-  return token;
+
+  return tokens;
 }
 
 /**
@@ -159,5 +179,6 @@ export const CONFIG = {
     expectation: "Expected a non-negative port number (0 picks a free port).",
   }),
   httpBind: readOptionalEnv("CLICKUP_MCP_BIND") || "127.0.0.1",
-  httpAuthToken: readAuthToken(mcpTransport),
+  // One per client device (CLICKUP_MCP_AUTH_TOKEN, _2, _3, ...); any of them authenticates.
+  httpAuthTokens: readAuthTokens(mcpTransport),
 };

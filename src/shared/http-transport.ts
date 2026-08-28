@@ -33,7 +33,7 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 
 /**
- * Constant-time bearer check against the single static token this MCP is guarded by.
+ * Constant-time bearer check against the device tokens this MCP is guarded by.
  * Lengths are compared first because timingSafeEqual throws on a length mismatch
  * instead of returning false - that branch itself leaks nothing beyond "wrong length",
  * which is not a secret.
@@ -44,23 +44,27 @@ function isAuthorized(req: IncomingMessage): boolean {
     return false;
   }
   const provided = Buffer.from(header.slice("Bearer ".length));
-  const expected = Buffer.from(CONFIG.httpAuthToken as string);
-  if (provided.length !== expected.length) {
-    return false;
-  }
-  return timingSafeEqual(provided, expected);
+  // Any configured token authenticates - they differ only in which device holds them,
+  // so revoking one machine is deleting its env var, not rotating everyone else's.
+  return CONFIG.httpAuthTokens.some((candidate) => {
+    const expected = Buffer.from(candidate);
+    if (provided.length !== expected.length) {
+      return false;
+    }
+    return timingSafeEqual(provided, expected);
+  });
 }
 
 /**
  * Starts the Streamable HTTP transport: one McpServer per session (created via
- * `createServer`), guarded by a single static bearer token. This MCP stays a
- * single-user tool - network exposure is expected to be a private Tailscale IP,
- * not the public internet - so there is no per-user auth, just the one token.
+ * `createServer`), guarded by static bearer tokens - one per client device. This MCP
+ * stays a single-user tool - network exposure is expected to be a private Tailscale IP,
+ * not the public internet - so the tokens are not identities, only revocation units.
  */
 export function startHttpTransport(createServer: () => McpServer): Promise<Server> {
-  if (!CONFIG.httpAuthToken) {
-    // Defensive only: CONFIG already refuses to build when transport=http without a
-    // valid token, so this can't actually be reached.
+  if (CONFIG.httpAuthTokens.length === 0) {
+    // Defensive only: CONFIG already refuses to build when transport=http without at
+    // least one valid token, so this can't actually be reached.
     throw new Error("CLICKUP_MCP_AUTH_TOKEN is required for the http transport.");
   }
 

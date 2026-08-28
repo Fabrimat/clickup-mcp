@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Container bakes in `CLICKUP_MCP_TRANSPORT=http`, `CLICKUP_MCP_BIND=0.0.0.0`, and `CLICKUP_MCP_PORT=3231` defaults
   - README documents Docker Compose quickstart and CapRover deployment (Container HTTP Port 3231, HTTPS enforcement, public-internet security warning, instance count and proxy_read_timeout notes)
 - **Unauthenticated `/health` endpoint** - Returns 200 without a bearer token, used by the container's `HEALTHCHECK` and handy for confirming TLS/proxy routing before testing with real requests
+- **Per-device bearer tokens** - `CLICKUP_MCP_AUTH_TOKEN_2`, `_3`, ... alongside the existing `CLICKUP_MCP_AUTH_TOKEN`, using the same contiguous numbering as the account vars
+  - Any configured token authenticates; they are revocation units, not identities. A lost machine is revoked by deleting its line and restarting, instead of rotating the token on every client
+  - Each token is still validated at startup (min 16 chars, naming the offending variable) and compared timing-safely
 
 ## [1.7.2] - 2026-08-17
 

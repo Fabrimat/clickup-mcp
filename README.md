@@ -253,6 +253,8 @@ CLICKUP_MCP_TRANSPORT=http
 CLICKUP_MCP_PORT=3231
 CLICKUP_MCP_BIND=100.x.y.z
 CLICKUP_MCP_AUTH_TOKEN=replace-with-output-of-openssl-rand-hex-32
+# Optional: one more token per extra device, so you can revoke them individually
+#CLICKUP_MCP_AUTH_TOKEN_2=a-different-openssl-rand-hex-32
 ```
 
 Generate the token with `openssl rand -hex 32`. `CLICKUP_MCP_BIND` is the VPS's own Tailscale IP (find it with `tailscale ip -4`).
@@ -411,6 +413,7 @@ This MCP server can be configured using environment variables. In the desktop ex
 - `CLICKUP_MCP_PORT`: (Optional, http transport only) Port to listen on. Defaults to `3231`.
 - `CLICKUP_MCP_BIND`: (Optional, http transport only) Bind address. Defaults to `127.0.0.1`. Set this to your Tailscale IP (e.g. `100.x.y.z`) to make the server reachable over your tailnet; `0.0.0.0` binds to every interface, including the public internet if the host has one - at your own risk.
 - `CLICKUP_MCP_AUTH_TOKEN`: (Required when `CLICKUP_MCP_TRANSPORT=http`) A static bearer token guarding every request. There is no other auth layer, so treat it like a password. Generate one with `openssl rand -hex 32`. Must be at least 16 characters; the server refuses to start otherwise.
+- `CLICKUP_MCP_AUTH_TOKEN_2`, `_3`, ...: (Optional, http transport only) Additional bearer tokens, one per client device. Any configured token authenticates - they are revocation units, not identities. Numbering must be contiguous, and each must also be at least 16 characters. Revoke a lost machine by deleting its line and restarting, instead of rotating the token on every client.
 
 ### Multiple Accounts / Workspaces
 

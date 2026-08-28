@@ -6,12 +6,14 @@ import type { AddressInfo } from "node:net";
 // valid token, so they must be set before the first dynamic import below.
 process.env.CLICKUP_MCP_TRANSPORT = "http";
 process.env.CLICKUP_MCP_AUTH_TOKEN = "a-very-secret-test-token-1234";
+process.env.CLICKUP_MCP_AUTH_TOKEN_2 = "a-second-device-token-5678";
 process.env.CLICKUP_MCP_PORT = "0"; // ephemeral port
 process.env.CLICKUP_MCP_BIND = "127.0.0.1";
 process.env.CLICKUP_API_KEY = "test-key";
 process.env.CLICKUP_TEAM_ID = "team1";
 
 const TOKEN = process.env.CLICKUP_MCP_AUTH_TOKEN;
+const SECOND_DEVICE_TOKEN = process.env.CLICKUP_MCP_AUTH_TOKEN_2;
 
 async function startTestServer() {
   const { startHttpTransport } = await import("../shared/http-transport");
@@ -90,6 +92,26 @@ test("http transport accepts the correct token and starts a session on initializ
     assert.ok(sessionId, "expected a mcp-session-id response header");
     // Body must be drained, or Node keeps the ephemeral SSE connection alive and the
     // test process never exits cleanly.
+    await response.body?.cancel();
+  } finally {
+    httpServer.close();
+  }
+});
+
+test("http transport accepts any configured device token, not just the first", async () => {
+  const { httpServer, url } = await startTestServer();
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${SECOND_DEVICE_TOKEN}`,
+      },
+      body: JSON.stringify(initializeBody),
+    });
+    assert.equal(response.status, 200);
+    assert.ok(response.headers.get("mcp-session-id"), "expected a mcp-session-id response header");
     await response.body?.cancel();
   } finally {
     httpServer.close();
