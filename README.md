@@ -295,11 +295,21 @@ Claude Desktop has no native way to send a header for an HTTP MCP server, so go 
   "mcpServers": {
     "clickup": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "http://100.x.y.z:3231/mcp", "--header", "Authorization: Bearer <token>"]
+      "args": [
+        "-y",
+        "mcp-remote",
+        "http://100.x.y.z:3231/mcp",
+        "--allow-http",
+        "--header",
+        "Authorization:${CLICKUP_MCP_AUTH}"
+      ],
+      "env": { "CLICKUP_MCP_AUTH": "Bearer <token>" }
     }
   }
 }
 ```
+
+Two details that are easy to get wrong here. `--allow-http` is required: `mcp-remote` refuses any non-HTTPS URL that is not localhost, and over Tailscale the transport is already encrypted by WireGuard, so plain HTTP is the normal case. And the token goes through an `env` entry rather than inline, because `mcp-remote` substitutes `${VAR}` into the header itself - which sidesteps the question of how a header value containing a space survives argument parsing. On Windows, set `"command": "npx.cmd"`: Electron spawns the command without a shell, so bare `npx` may not resolve.
 
 **Updating:** same as the SSH variant - `git pull && npm install && npm run build` on the VPS, then `sudo systemctl restart clickup-mcp`.
 
