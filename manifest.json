@@ -36,7 +36,7 @@
   "tools": [
     {
       "name": "getTaskById",
-      "description": "Get a ClickUp task with images and comments by ID. Always use this URL when referencing tasks in conversations or sharing with others."
+      "description": "Get a ClickUp task with images, comments, custom fields, and checklists by ID. Always use this URL when referencing tasks in conversations or sharing with others."
     },
     {
       "name": "addComment",
@@ -47,16 +47,20 @@
       "description": "Replace the text of an own task comment within a configurable time window (default 24 hours) instead of posting a follow-up comment. Formatting and images are preserved; comments by other users and older comments are refused."
     },
     {
+      "name": "deleteComment",
+      "description": "Permanently deletes a task comment. Only comments written by the API token's own user within the edit window (default 24 hours) can be deleted; older comments and other people's comments are refused. Prefer editComment over deleteComment when correcting a mistake."
+    },
+    {
       "name": "updateTask",
-      "description": "Update various aspects of an existing task including name, description (append-only), status, priority, dates, tags, assignees, and parent relationships. Images in the appended description are uploaded and embedded automatically."
+      "description": "Update various aspects of an existing task including name, description (append-only), status, priority, dates, tags, assignees (add or remove), dependencies, points, and custom field values. Images in the appended description are uploaded and embedded automatically."
     },
     {
       "name": "createTask",
-      "description": "Create a new task in a specific list with full markdown support, assignment to users, and automatic linking to related tasks. Images in the description are uploaded and embedded automatically."
+      "description": "Create a new task in a specific list with full markdown support, assignment to users, custom field values, custom task types, points, and automatic linking to related tasks. Images in the description are uploaded and embedded automatically."
     },
     {
       "name": "searchTasks",
-      "description": "Search tasks by name, content, assignees, and ID with fuzzy matching and support for multiple search terms (OR logic). Can filter by list_ids, space_ids, todo status, or tasks assigned to current user."
+      "description": "Search tasks by name, content, assignees, and ID with fuzzy matching and support for multiple search terms (OR logic). Can filter by list_ids, space_ids, todo status, custom fields, or tasks assigned to current user."
     },
     {
       "name": "searchSpaces",
@@ -71,8 +75,32 @@
       "description": "Append documentation or context to a list's description (append-only for safety) with markdown support and timestamp tracking."
     },
     {
+      "name": "createFolder",
+      "description": "Creates a new folder in a space to organize lists. Use this to prepare workspace structure before adding lists to it."
+    },
+    {
+      "name": "createList",
+      "description": "Creates a new list, either inside a folder or folderless directly in a space. Provide exactly one of folder_id or space_id."
+    },
+    {
+      "name": "deleteList",
+      "description": "Permanently deletes an empty list (refuses if it still has tasks) and cannot be undone. Requires confirm: true as an explicit safety guard."
+    },
+    {
       "name": "getTimeEntries",
       "description": "Get time entries for a specific task or all user's time entries with hierarchical display (List -> Task -> User -> Entries). Supports date filtering and team member inclusion."
+    },
+    {
+      "name": "getRunningTimer",
+      "description": "Shows any live timer(s) currently running, across every configured workspace. Use this before startTimer to see what is already running."
+    },
+    {
+      "name": "startTimer",
+      "description": "Starts a live timer on a task for the current user. Most workspaces allow one running timer at a time - check getRunningTimer first if unsure."
+    },
+    {
+      "name": "stopTimer",
+      "description": "Stops the currently running timer. With several workspaces configured, pass team_id to target a specific one; otherwise the running timer is found automatically."
     },
     {
       "name": "createTimeEntry",
@@ -83,12 +111,56 @@
       "description": "Get a ClickUp document with page structure and content. Supports reading specific pages and provides complete document metadata with navigation."
     },
     {
+      "name": "searchDocuments",
+      "description": "Searches documents by name across all configured workspaces - use this to discover a doc_id before calling readDocument. Uses fuzzy matching and returns recently updated documents if no search terms are given."
+    },
+    {
       "name": "updateDocumentPage",
       "description": "Update an existing document page's content and/or name. Requires both doc_id and page_id from readDocument. Supports append mode to add content without overwriting."
     },
     {
       "name": "createDocumentOrPage",
       "description": "Create a new document with its first page (using space_id or list_id), add a page to an existing document (using doc_id), or create a sub-page (using doc_id and parent_page_id). Supports markdown content."
+    },
+    {
+      "name": "getGoals",
+      "description": "Gets OKR-style goals and their key results from ClickUp. With goal_id, returns that goal in full detail; without goal_id, lists the workspace's goals grouped by folder."
+    },
+    {
+      "name": "createGoal",
+      "description": "Creates a new OKR-style goal in a workspace, optionally with its key results. Owners default to the current user when not provided."
+    },
+    {
+      "name": "updateGoal",
+      "description": "Edits a goal's fields (name, description, due_date, owners, color) and/or moves a key result's current progress."
+    },
+    {
+      "name": "getViews",
+      "description": "Lists the saved views (List/Board/Calendar/Gantt/...) defined on a list, folder, space, or the whole workspace, summarizing each view's filters, grouping, and sorting."
+    },
+    {
+      "name": "getViewTasks",
+      "description": "Fetches the tasks a saved view actually shows, one page at a time (up to 50 tasks per page), rendered the same way as searchTasks."
+    },
+    {
+      "name": "createChecklist",
+      "description": "Creates a checklist on a task, optionally pre-populated with items. Use this to break a task down into trackable sub-steps with live progress on the task."
+    },
+    {
+      "name": "updateChecklistItem",
+      "description": "Edits or deletes a checklist or one of its items. Provide item_id to act on a single item (rename, check/uncheck, reassign, or delete); omit to act on the checklist itself."
+    },
+    {
+      "name": "getChatChannels",
+      "description": "Lists ClickUp Chat channels (channels, DMs, group DMs) merged across every configured workspace. With fuzzy name/topic search, returns most recently active channels if no search terms given."
+    },
+    {
+      "name": "getChatMessages",
+      "description": "Reads messages from a ClickUp Chat channel, or - when message_id is provided - the replies to that specific message. Use getChatChannels first to find a channel_id."
+    },
+    {
+      "name": "sendChatMessage",
+      "description": "Posts a new message to a ClickUp Chat channel visible to other workspace members. Provide channel_id and markdown content; optionally provide reply_to_message_id for threaded replies."
     }
   ],
   "user_config": {

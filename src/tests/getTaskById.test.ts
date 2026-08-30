@@ -32,7 +32,29 @@ test('getTaskById makes correct API calls', async (t) => {
       status: { status: 'open', type: 'open' },
       url: 'https://app.clickup.com/t/task123',
       date_created: '0',
-      date_updated: '0'
+      date_updated: '0',
+      custom_fields: [
+        {
+          id: 'f-stage',
+          name: 'Stage',
+          type: 'drop_down',
+          type_config: {
+            options: [
+              { id: 'opt-lead', name: 'Lead', orderindex: 0 },
+              { id: 'opt-won', name: 'Won', orderindex: 1 },
+            ],
+          },
+          value: 1,
+        },
+        {
+          // GET task returns every field defined on the list - unset ones simply have
+          // no `value` key
+          id: 'f-notes',
+          name: 'Client Notes',
+          type: 'text',
+          type_config: {},
+        },
+      ],
     });
 
   client.intercept({ path: /\/api\/v2\/task\/task123\/comment.*/, method: 'GET' })
@@ -54,9 +76,19 @@ test('getTaskById makes correct API calls', async (t) => {
   registerTaskToolsRead(serverStub, [{ user: { username: 'me', id: 'u1' } }] as any);
 
   const result = await tools.getTaskById({ id: 'task123' });
-  assert.ok(result.content.some((block: any) =>
+  const metadata = result.content.find((block: any) =>
     typeof block.text === 'string' && block.text.includes('task_id: task123')
-  ));
+  );
+  assert.ok(metadata, 'the metadata block must be part of the response');
+
+  // The detail view is the write-back view: a dropdown decoded to its option name,
+  // plus the field_id and the options an agent needs to set it again.
+  assert.match(
+    metadata.text,
+    /custom_stage: Won \[field_id: f-stage, type: drop_down, options: "Lead" \(id: opt-lead\), "Won" \(id: opt-won\)\]/
+  );
+  // ... including the fields that are defined on the list but still empty
+  assert.match(metadata.text, /custom_client_notes: \(empty\) \[field_id: f-notes, type: text\]/);
 
   (mockAgent as any).assertNoPendingInterceptors();
   await mockAgent.close();

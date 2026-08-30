@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { ACCOUNTS, ClickUpAccount, cuFetch, getRoute } from "../shared/accounts";
+import { ACCOUNTS, authedFetch, ClickUpAccount, cuFetch, getAccountForTeam, getRoute, registerRoute } from "../shared/accounts";
 import { getAllTeamMembers } from "../shared/utils";
 
 /**
@@ -55,7 +55,89 @@ function formatEntryTime(timestamp: number): string {
   return `${date.getFullYear()}-${month}-${day} ${hours}:${minutes}`;
 }
 
+/**
+ * Fetches the currently running time entry (if any) for one specific account.
+ *
+ * `/time_entries/current` carries no resource id of its own for cuFetch to route on, so
+ * this pins a per-account routeKey to that exact account right before the call. With a
+ * single account cuFetch ignores the routeKey and just hits that account directly; with
+ * several it finds the pre-registered route and fetches only that account - no probing
+ * of the other workspaces, and no bare fetch() either.
+ */
+async function fetchCurrentEntry(account: ClickUpAccount): Promise<any | null> {
+  try {
+    const routeKey = `timer-current:${account.teamId}`;
+    registerRoute(routeKey, account);
+    const response = await cuFetch(
+      (acc) => `https://api.clickup.com/api/v2/team/${acc.teamId}/time_entries/current`,
+      undefined,
+      routeKey
+    );
+
+    if (!response.ok) {
+      console.error(`Error fetching running timer for workspace ${account.name} (team_id: ${account.teamId}): ${response.status} ${response.statusText}`);
+      return null;
+    }
+
+    const data = await response.json();
+    return data?.data ?? null;
+  } catch (error) {
+    console.error(`Error fetching running timer for workspace ${account.name} (team_id: ${account.teamId}):`, error);
+    return null;
+  }
+}
+
 export function registerTimeToolsRead(server: McpServer) {
+  server.tool(
+    "getRunningTimer",
+    [
+      "Shows any live timer(s) currently running, across every configured workspace.",
+      "Use this before startTimer to see what (if anything) is already running, or to check progress on a task being timed.",
+    ].join("\n"),
+    {},
+    {
+      readOnlyHint: true
+    },
+    async () => {
+      try {
+        const perAccount = await Promise.all(
+          ACCOUNTS.map(async (account) => ({ account, entry: await fetchCurrentEntry(account) }))
+        );
+        const running = perAccount.filter((r) => r.entry);
+
+        if (running.length === 0) {
+          return {
+            content: [{ type: "text" as const, text: "No timer is currently running in any configured workspace." }],
+          };
+        }
+
+        const lines = running.map(({ account, entry }) => {
+          const taskId = entry.task?.id || 'unknown';
+          const taskName = entry.task?.name || 'Unknown task';
+          const startMs = parseInt(entry.start);
+          const elapsedMs = Date.now() - startMs;
+          const workspaceLabel = ACCOUNTS.length > 1 ? ` [${account.name}, team_id: ${account.teamId}]` : '';
+          const descriptionLine = entry.description ? ` | ${entry.description}` : '';
+          return `⏱️ ${taskName} (task_id: ${taskId})${workspaceLabel} - running for ${formatDuration(elapsedMs)} (started ${formatEntryTime(startMs)})${descriptionLine}`;
+        });
+
+        return {
+          content: [{ type: "text" as const, text: `Running timer(s):\n${lines.join('\n')}` }],
+        };
+      } catch (error) {
+        console.error('Error fetching running timer:', error);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error fetching running timer: ${error instanceof Error ? error.message : 'Unknown error'}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
   server.tool(
     "getTimeEntries",
     "Gets time entries for a specific task or all user's time entries. Returns last 30 days by default if no dates specified.",
@@ -115,9 +197,7 @@ export function registerTimeToolsRead(server: McpServer) {
             }
           }
 
-          const response = await fetch(`https://api.clickup.com/api/v2/team/${account.teamId}/time_entries?${params}`, {
-            headers: { Authorization: account.apiKey },
-          });
+          const response = await authedFetch(account, `https://api.clickup.com/api/v2/team/${account.teamId}/time_entries?${params}`);
 
           if (!response.ok) {
             console.error(`Error fetching time entries for workspace ${account.name} (team_id: ${account.teamId}): ${response.status} ${response.statusText}`);
@@ -377,6 +457,195 @@ function processTimeEntriesData(entries: any[], task_id?: string, start_date?: s
 }
 
 export function registerTimeToolsWrite(server: McpServer) {
+  server.tool(
+    "startTimer",
+    [
+      "Starts a live timer on a task for the current user.",
+      "Most workspaces only allow one running timer at a time - check getRunningTimer first if unsure.",
+      "Use createTimeEntry instead if you already know the duration and want to book time after the fact."
+    ].join("\n"),
+    {
+      task_id: z.string().min(6).max(9).describe("The 6-9 character task ID to start tracking time against"),
+      description: z.string().optional().describe("Optional description for the time entry"),
+      billable: z.boolean().optional().describe("Optional flag marking the entry as billable")
+    },
+    {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+    },
+    async ({ task_id, description, billable }) => {
+      try {
+        const requestBody = {
+          tid: task_id,
+          ...(description && { description }),
+          ...(billable !== undefined && { billable })
+        };
+
+        // The task is the source of truth for which workspace this belongs to, same
+        // routing approach as createTimeEntry.
+        const response = await cuFetch(
+          (account) => `https://api.clickup.com/api/v2/team/${account.teamId}/time_entries/start`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestBody)
+          },
+          `task:${task_id}`
+        );
+
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          throw new Error(`Error starting timer: ${response.status} ${response.statusText} - ${JSON.stringify(errorData)}`);
+        }
+
+        const timeEntry = await response.json();
+        const entry = timeEntry.data || {};
+        const account = getRoute(`task:${task_id}`)!;
+        const startMs = parseInt(entry.start) || Date.now();
+
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: [
+                `Timer started successfully!`,
+                `entry_id: ${entry.id || 'N/A'}`,
+                `task_id: ${task_id}`,
+                ...(ACCOUNTS.length > 1 ? [`workspace: ${account.name} (team_id: ${account.teamId})`] : []),
+                `start_time: ${timestampToIso(startMs)}`,
+                ...(description ? [`description: ${description}`] : []),
+                `user: ${entry.user?.username || 'Current user'}`
+              ].join('\n')
+            }
+          ],
+        };
+
+      } catch (error) {
+        console.error('Error starting timer:', error);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error starting timer: ${error instanceof Error ? error.message : 'Unknown error'}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  server.tool(
+    "stopTimer",
+    [
+      "Stops the currently running timer.",
+      "With several workspaces configured, pass team_id to target a specific one; otherwise the running timer is found automatically.",
+      "If more than one workspace has a timer running simultaneously, this asks which team_id to stop rather than guessing - it never stops a workspace's timer without first confirming one is running there."
+    ].join("\n"),
+    {
+      team_id: z.string().optional().describe("Optional team/workspace ID whose timer to stop. Required when multiple configured workspaces have a timer running at the same time.")
+    },
+    {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+    },
+    async ({ team_id }) => {
+      try {
+        let account: ClickUpAccount;
+
+        if (team_id) {
+          account = getAccountForTeam(team_id);
+          const entry = await fetchCurrentEntry(account);
+          if (!entry) {
+            return {
+              content: [{ type: "text" as const, text: `No timer is currently running in workspace ${account.name} (team_id: ${account.teamId}).` }],
+            };
+          }
+        } else {
+          // No team_id given: probe every account's /current (read-only) to find the one
+          // running timer. Never fire the write until exactly one workspace is confirmed.
+          const perAccount = await Promise.all(
+            ACCOUNTS.map(async (acc) => ({ account: acc, entry: await fetchCurrentEntry(acc) }))
+          );
+          const running = perAccount.filter((r) => r.entry);
+
+          if (running.length === 0) {
+            return {
+              content: [{ type: "text" as const, text: "No timer is currently running in any configured workspace." }],
+            };
+          }
+
+          if (running.length > 1) {
+            const lines = running.map(({ account, entry }) =>
+              `- ${account.name} (team_id: ${account.teamId}): ${entry.task?.name || 'Unknown task'} (task_id: ${entry.task?.id || 'unknown'})`
+            );
+            return {
+              content: [{
+                type: "text" as const,
+                text: `Multiple workspaces have a timer running - pass team_id to specify which one to stop:\n${lines.join('\n')}`
+              }],
+            };
+          }
+
+          account = running[0].account;
+        }
+
+        // The owning account is now confirmed to have a running timer - pin the route to
+        // it so cuFetch performs the write against exactly that workspace, no probing.
+        const routeKey = `timer-stop:${account.teamId}`;
+        registerRoute(routeKey, account);
+        const response = await cuFetch(
+          (acc) => `https://api.clickup.com/api/v2/team/${acc.teamId}/time_entries/stop`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+          },
+          routeKey
+        );
+
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          throw new Error(`Error stopping timer: ${response.status} ${response.statusText} - ${JSON.stringify(errorData)}`);
+        }
+
+        const timeEntry = await response.json();
+        const entry = timeEntry.data || {};
+        const startMs = parseInt(entry.start) || Date.now();
+        const rawDuration = parseInt(entry.duration) || 0;
+        const durationMs = rawDuration < 0 ? Date.now() - startMs : rawDuration;
+
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: [
+                `Timer stopped successfully!`,
+                `entry_id: ${entry.id || 'N/A'}`,
+                `task_id: ${entry.task?.id || 'N/A'}`,
+                `task_name: ${entry.task?.name || 'N/A'}`,
+                ...(ACCOUNTS.length > 1 ? [`workspace: ${account.name} (team_id: ${account.teamId})`] : []),
+                `duration: ${formatDuration(durationMs)}`,
+                `start_time: ${timestampToIso(startMs)}`,
+              ].join('\n')
+            }
+          ],
+        };
+
+      } catch (error) {
+        console.error('Error stopping timer:', error);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error stopping timer: ${error instanceof Error ? error.message : 'Unknown error'}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
   server.tool(
     "createTimeEntry",
     [

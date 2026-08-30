@@ -1,4 +1,4 @@
-import {ACCOUNTS, ClickUpAccount, cuFetch, getRoute, registerRoute} from "./accounts";
+import {ACCOUNTS, authedFetch, ClickUpAccount, cuFetch, getRoute, registerRoute} from "./accounts";
 import Fuse from 'fuse.js';
 
 const GLOBAL_REFRESH_INTERVAL = 60000; // 60 seconds - that is the rate limit time frame
@@ -28,9 +28,7 @@ export async function getCurrentUser(account: ClickUpAccount) {
 
   // Create the fetch promise
   const fetchPromise = (async () => {
-    const userResponse = await fetch("https://api.clickup.com/api/v2/user", {
-      headers: { Authorization: account.apiKey },
-    });
+    const userResponse = await authedFetch(account, "https://api.clickup.com/api/v2/user");
 
     if (!userResponse.ok) {
       // Name the account: with several tokens configured, a bare status tells nobody
@@ -188,21 +186,54 @@ async function fetchTasks(
 
     const queryString = queryParams.join('&');
 
-    // Fetch multiple pages in parallel
+    // Fetch pages in small parallel batches instead of one 30-wide burst, and stop
+    // requesting further batches once a batch contains a non-ok or empty page: ClickUp
+    // pages are returned in a stable order (order_by=updated), so that signals there is
+    // nothing more to gain downstream. This keeps most of the original parallelism
+    // (a batch is still one round trip) while capping how many pages a single 429/5xx
+    // can cost, and - unlike a fully sequential walk - a mid-batch failure only risks
+    // the other pages in that same batch, not the rest of the account's pages.
     const maxPages = space_ids?.length || list_ids?.length || accountAssignees?.length ? 10 : 30; // Fewer pages for filtered searches
-    const taskListsPromises = [...Array(maxPages)].map(async (_, i) => {
-      const url = `https://api.clickup.com/api/v2/team/${account.teamId}/task?${queryString}&page=${i}`;
-      try {
-        const res = await fetch(url, {headers: {Authorization: account.apiKey}});
-        return await res.json();
-      } catch (e) {
-        console.error(`Error fetching page ${i}:`, e);
-        return {tasks: []};
-      }
-    });
+    const BATCH_SIZE = 5;
+    const tasks: any[] = [];
+    for (let batchStart = 0; batchStart < maxPages; batchStart += BATCH_SIZE) {
+      const batchEnd = Math.min(batchStart + BATCH_SIZE, maxPages);
+      const batchResults = await Promise.all(
+        Array.from({length: batchEnd - batchStart}, (_, offset) => {
+          const i = batchStart + offset;
+          return (async (): Promise<{ok: boolean; tasks: any[]}> => {
+            const url = `https://api.clickup.com/api/v2/team/${account.teamId}/task?${queryString}&page=${i}`;
+            try {
+              const res = await authedFetch(account, url);
+              if (!res.ok) {
+                // Previously silently became {tasks: []} here, so a 429/5xx quietly
+                // dropped tasks from the search index with no trace. Surface it instead.
+                console.error(
+                  `Error fetching task page ${i} for workspace ${account.name} (team_id: ${account.teamId}): ${res.status} ${res.statusText}`
+                );
+                return {ok: false, tasks: []};
+              }
+              const json = await res.json();
+              return {ok: true, tasks: json.tasks || []};
+            } catch (e) {
+              console.error(`Error fetching page ${i} for workspace ${account.name} (team_id: ${account.teamId}):`, e);
+              return {ok: false, tasks: []};
+            }
+          })();
+        })
+      );
 
-    const taskLists = await Promise.all(taskListsPromises);
-    const tasks: any[] = taskLists.flatMap(taskList => taskList.tasks || []);
+      let stop = false;
+      for (const result of batchResults) {
+        tasks.push(...result.tasks);
+        if (!result.ok || result.tasks.length === 0) {
+          stop = true;
+        }
+      }
+      if (stop) {
+        break;
+      }
+    }
 
     tasks.forEach(task => {
       task._workspace = {teamId: account.teamId, name: account.name};
@@ -385,9 +416,7 @@ export async function getSpaceSearchIndex(): Promise<Fuse<any> | null> {
     const perAccount = await Promise.all(ACCOUNTS.map(async (account) => {
       try {
         const url = `https://api.clickup.com/api/v2/team/${account.teamId}/space`;
-        const response = await fetch(url, {
-          headers: { Authorization: account.apiKey },
-        });
+        const response = await authedFetch(account, url);
 
         if (!response.ok) {
           throw new Error(`Error fetching spaces: ${response.status} ${response.statusText}`);
@@ -491,27 +520,21 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
       const account = await resolveSpaceAccount(spaceId);
 
       const [folders, lists, documents] = await Promise.all([
-        fetch(`https://api.clickup.com/api/v2/space/${spaceId}/folder`, {
-          headers: {Authorization: account.apiKey},
-        })
+        authedFetch(account, `https://api.clickup.com/api/v2/space/${spaceId}/folder`)
           .then(response => response.json())
           .then(json => json.folders || [])
           .catch(e => {
             console.error(e);
             return []
           }),
-        fetch(`https://api.clickup.com/api/v2/space/${spaceId}/list`, {
-          headers: {Authorization: account.apiKey},
-        })
+        authedFetch(account, `https://api.clickup.com/api/v2/space/${spaceId}/list`)
           .then(response => response.json())
           .then(json => json.lists || [])
           .catch(e => {
             console.error(e);
             return []
           }),
-        fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs?parent_id=${spaceId}`, {
-          headers: {Authorization: account.apiKey},
-        })
+        authedFetch(account, `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs?parent_id=${spaceId}`)
           .then(response => response.json())
           .then(json => json.docs || [])
           .catch(e => {
@@ -523,9 +546,9 @@ export async function getSpaceContent(spaceId: string): Promise<{ lists: any[], 
       // For each folder, also fetch its lists
       const folderListPromises = folders.map(async (folder: any) => {
         try {
-          const folderListResponse = await fetch(
-            `https://api.clickup.com/api/v2/folder/${folder.id}/list`,
-            { headers: { Authorization: account.apiKey } }
+          const folderListResponse = await authedFetch(
+            account,
+            `https://api.clickup.com/api/v2/folder/${folder.id}/list`
           );
           if (folderListResponse.ok) {
             const folderListData = await folderListResponse.json();
@@ -576,9 +599,7 @@ export async function getAllTeamMembers(account: ClickUpAccount): Promise<string
   // Create the fetch promise
   const fetchPromise = (async (): Promise<string[]> => {
     try {
-      const response = await fetch(`https://api.clickup.com/api/v2/team`, {
-        headers: { Authorization: account.apiKey },
-      });
+      const response = await authedFetch(account, `https://api.clickup.com/api/v2/team`);
 
       if (!response.ok) {
         console.error(`Error fetching teams: ${response.status} ${response.statusText}`);

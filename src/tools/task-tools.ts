@@ -2,9 +2,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { convertMarkdownToToolCallResult, convertClickUpTextItemsToToolCallResult } from "../clickup-text";
 import { ContentBlock, DatedContentEvent, ImageMetadataBlock } from "../shared/types";
-import { ACCOUNTS, ClickUpAccount, cuFetch, getRoute, registerRoute } from "../shared/accounts";
+import { ACCOUNTS, authedFetch, ClickUpAccount, cuFetch, getRoute, registerRoute } from "../shared/accounts";
 import { isTaskId, getSpaceDetails, getAllTeamMembers } from "../shared/utils";
 import { downloadImages } from "../shared/image-processing";
+import { renderCustomFields } from "../shared/custom-fields";
+import { renderChecklists } from "../shared/checklists";
 
 // Read-specific utility functions
 
@@ -91,9 +93,10 @@ async function fetchTaskTimeEntries(taskId: string, account: ClickUpAccount): Pr
       params.append('assignee', teamMembers.join(','));
     }
 
-    const response = await fetch(`https://api.clickup.com/api/v2/team/${account.teamId}/time_entries?${params}`, {
-      headers: { Authorization: account.apiKey },
-    });
+    const response = await authedFetch(
+      account,
+      `https://api.clickup.com/api/v2/team/${account.teamId}/time_entries?${params}`
+    );
 
     if (!response.ok) {
       console.error(`Error fetching time entries for task ${taskId}: ${response.status} ${response.statusText}`);
@@ -170,9 +173,9 @@ async function buildTaskDetailBlocks(task: any, account: ClickUpAccount): Promis
 }
 
 async function loadTaskComments(id: string, account: ClickUpAccount): Promise<DatedContentEvent[]> {
-  const response = await fetch(
-    `https://api.clickup.com/api/v2/task/${id}/comment?start_date=0`, // Ensure all comments are fetched
-    { headers: { Authorization: account.apiKey } }
+  const response = await authedFetch(
+    account,
+    `https://api.clickup.com/api/v2/task/${id}/comment?start_date=0` // Ensure all comments are fetched
   );
   if (!response.ok) {
     console.error(`Error fetching comments for task ${id}: ${response.status} ${response.statusText}`);
@@ -204,7 +207,7 @@ async function loadTaskComments(id: string, account: ClickUpAccount): Promise<Da
 async function loadTimeInStatusHistory(taskId: string, account: ClickUpAccount): Promise<DatedContentEvent[]> {
   const url = `https://api.clickup.com/api/v2/task/${taskId}/time_in_status`;
   try {
-    const response = await fetch(url, { headers: { Authorization: account.apiKey } });
+    const response = await authedFetch(account, url);
     if (!response.ok) {
       console.error(`Error fetching time in status for task ${taskId}: ${response.status} ${response.statusText}`);
       return [];
@@ -409,30 +412,13 @@ export async function generateTaskMetadata(task: any, timeEntries?: any[], isDet
     metadataLines.push(`archived: true`);
   }
 
-  // Add custom fields if they exist
-  if (task.custom_fields && task.custom_fields.length > 0) {
-    task.custom_fields.forEach((field: any) => {
-      if (field.value !== undefined && field.value !== null && field.value !== '') {
-        const fieldName = field.name.toLowerCase().replace(/\s+/g, '_');
-        let fieldValue = field.value;
+  // Add checklists if they exist
+  metadataLines.push(...renderChecklists(task));
 
-        // Handle different custom field types
-        if (field.type === 'drop_down' && typeof field.value === 'number') {
-          // For dropdown fields, find the selected option
-          const selectedOption = field.type_config?.options?.find((opt: any) => opt.orderindex === field.value);
-          fieldValue = selectedOption?.name || field.value;
-        } else if (Array.isArray(field.value)) {
-          // For multi-select or array values
-          fieldValue = field.value.map((v: any) => v.name || v).join(', ');
-        } else if (typeof field.value === 'object') {
-          // For object values (like users), extract meaningful data
-          fieldValue = field.value.username || field.value.name || JSON.stringify(field.value);
-        }
-
-        metadataLines.push(`custom_${fieldName}: ${fieldValue}`);
-      }
-    });
-  }
+  // Add custom fields - the detail view also lists the empty ones with their field_id,
+  // type and options so the agent can write them back; search results only get the
+  // decoded values, because 50 tasks must not pay for 50 copies of the field schema.
+  metadataLines.push(...renderCustomFields(task, isDetailView));
 
   return {
     type: "text" as const,

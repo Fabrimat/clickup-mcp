@@ -15,6 +15,10 @@ import { registerSpaceTools } from "./tools/space-tools";
 import { registerListToolsRead, registerListToolsWrite } from "./tools/list-tools";
 import { registerTimeToolsRead, registerTimeToolsWrite } from "./tools/time-tools";
 import { registerDocumentToolsRead, registerDocumentToolsWrite } from "./tools/doc-tools";
+import { registerChecklistTools } from "./tools/checklist-tools";
+import { registerViewTools } from "./tools/view-tools";
+import { registerGoalToolsRead, registerGoalToolsWrite } from "./tools/goal-tools";
+import { registerChatToolsRead, registerChatToolsWrite } from "./tools/chat-tools";
 import { registerSpaceResources } from "./resources/space-resources";
 
 // Create server variable that will be initialized later
@@ -183,6 +187,9 @@ Use the ClickUp search tools to find tasks assigned to me, and get detailed info
     registerListToolsRead(newServer);
     registerTimeToolsRead(newServer);
     registerDocumentToolsRead(newServer);
+    registerViewTools(newServer);
+    registerGoalToolsRead(newServer);
+    registerChatToolsRead(newServer);
   } else if (CONFIG.mode === 'write') {
     // All tools (full functionality)
     registerTaskToolsRead(newServer, accountUsers);
@@ -196,6 +203,12 @@ Use the ClickUp search tools to find tasks assigned to me, and get detailed info
     registerTimeToolsWrite(newServer);
     registerDocumentToolsRead(newServer);
     registerDocumentToolsWrite(newServer);
+    registerViewTools(newServer);
+    registerGoalToolsRead(newServer);
+    registerGoalToolsWrite(newServer);
+    registerChatToolsRead(newServer);
+    registerChatToolsWrite(newServer);
+    registerChecklistTools(newServer);
   }
 
   return newServer;

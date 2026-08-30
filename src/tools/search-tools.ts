@@ -3,9 +3,31 @@ import {z} from "zod";
 import {CONFIG} from "../shared/config";
 import {ClickUpAccount, cuFetch, getAccountForTeam, getRoute} from "../shared/accounts";
 import {isTaskId, getTaskSearchIndex, performMultiTermSearch} from "../shared/utils";
+import {normalizeCustomFieldValue} from "../shared/custom-fields";
 import {generateTaskMetadata} from "./task-tools";
 
 const MAX_SEARCH_RESULTS = 50;
+
+/**
+ * Client-side custom-field filter over an already-fetched task, matched forgivingly
+ * (case-insensitive substring) since the filter value comes from an LLM. Keys match a
+ * field name (case-insensitive) or a field UUID. Uses normalizeCustomFieldValue so
+ * matching happens against the same decoded value a human would see, not the raw
+ * dropdown orderindex/label UUIDs stored on the task.
+ */
+function taskMatchesCustomFields(task: any, customFields: Record<string, string>): boolean {
+  const fields: any[] = task.custom_fields || [];
+  return Object.entries(customFields).every(([key, wantedRaw]) => {
+    const wanted = wantedRaw.toLowerCase();
+    const field = fields.find(
+      (f) => f.id === key || (typeof f.name === "string" && f.name.toLowerCase() === key.toLowerCase())
+    );
+    if (!field) {
+      return false;
+    }
+    return normalizeCustomFieldValue(field).toLowerCase().includes(wanted);
+  });
+}
 
 export function registerSearchTools(server: McpServer, accountUsers: { account: ClickUpAccount; user: any }[]) {
   // Dynamically construct the searchTasks description
@@ -19,6 +41,7 @@ export function registerSearchTools(server: McpServer, accountUsers: { account: 
     searchTasksDescriptionBase.push(`For optimal results, as your ClickUp tasks may be primarily in '${CONFIG.primaryLanguageHint}', consider providing search terms in English and '${CONFIG.primaryLanguageHint}'.`);
   }
 
+  searchTasksDescriptionBase.push("custom_fields filters the search results themselves (name/ID fuzzy-matched terms, or most recent tasks if no terms), not the underlying ClickUp query - so it narrows down to MAX_SEARCH_RESULTS matches rather than searching a larger set restricted to that field value.");
   searchTasksDescriptionBase.push("Always reference tasks by their URLs when discussing search results or suggesting actions.");
   searchTasksDescriptionBase.push("You'll get a rough overview of the tasks that match the search terms, sorted by relevance.");
   searchTasksDescriptionBase.push("Always use getTaskById to get more specific information if a task is relevant, and always share the task URL.");
@@ -64,11 +87,17 @@ export function registerSearchTools(server: McpServer, accountUsers: { account: 
         .string()
         .optional()
         .describe("Optional team_id to filter merged results down to a single workspace - only useful when multiple ClickUp accounts/workspaces are configured"),
+      custom_fields: z
+        .record(z.string())
+        .optional()
+        .describe(
+          "Filter for tasks whose custom field values match. Keys are custom field names (case-insensitive) or field IDs, values are matched case-insensitively as a substring of the field's decoded value. Applied to the search results after fetching (see tool description), not as a separate ClickUp query."
+        ),
     },
     {
       readOnlyHint: true
     },
-    async ({terms, list_ids, space_ids, only_todo, status, assigned_to_me, team_id}) => {
+    async ({terms, list_ids, space_ids, only_todo, status, assigned_to_me, team_id, custom_fields}) => {
       // Fail fast on a typo'd team_id instead of silently filtering everything out below.
       if (team_id) {
         getAccountForTeam(team_id);
@@ -101,6 +130,12 @@ export function registerSearchTools(server: McpServer, accountUsers: { account: 
           allTasks = allTasks.filter((task: any) => statusLower.includes(task.status.status.toLowerCase()));
         } else if (only_todo) {
           allTasks = allTasks.filter((task: any) => task.status.type !== "done" && task.status.type !== "closed");
+        }
+
+        // Apply custom field filtering (client-side, on the already-fetched tasks - see
+        // taskMatchesCustomFields)
+        if (custom_fields && Object.keys(custom_fields).length > 0) {
+          allTasks = allTasks.filter((task: any) => taskMatchesCustomFields(task, custom_fields));
         }
 
         // Sort by updated date (most recent first) and limit
@@ -188,6 +223,12 @@ export function registerSearchTools(server: McpServer, accountUsers: { account: 
         resultTasks = resultTasks.filter((task: any) => statusLower.includes(task.status.status.toLowerCase()));
       } else if (only_todo) {
         resultTasks = resultTasks.filter((task: any) => task.status.type !== "done" && task.status.type !== "closed");
+      }
+
+      // Apply custom field filtering (client-side, on the already-fetched tasks - see
+      // taskMatchesCustomFields)
+      if (custom_fields && Object.keys(custom_fields).length > 0) {
+        resultTasks = resultTasks.filter((task: any) => taskMatchesCustomFields(task, custom_fields));
       }
 
       // Apply result limit

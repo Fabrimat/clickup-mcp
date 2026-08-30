@@ -285,3 +285,82 @@ test("editComment keeps the old comment when an image is broken", async (t) => {
   t.mock.timers.runAll();
   t.mock.timers.reset();
 });
+
+test("deleteComment DELETEs a recent own comment", async (t) => {
+  enableTimers(t);
+  process.env.CLICKUP_API_KEY = "test-key";
+  process.env.CLICKUP_TEAM_ID = "team1";
+
+  const { registerTaskToolsWrite } = await import("../tools/task-write-tools");
+  const { mockAgent, client } = setupClient([ownComment()]);
+
+  let deleteCalled = false;
+  client
+    .intercept({ path: "/api/v2/comment/c1", method: "DELETE" })
+    .reply(() => {
+      deleteCalled = true;
+      return { statusCode: 200, data: {} };
+    });
+
+  const tools: Record<string, any> = {};
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
+
+  const result = await tools.deleteComment({ task_id: "task123", comment_id: "c1" });
+
+  assert.ok(deleteCalled, "the comment must actually be deleted");
+  const text = result.content[0].text;
+  assert.ok(text.includes("Comment deleted successfully"), text);
+  assert.ok(text.includes("deleted_text: Original text"), text);
+
+  await mockAgent.close();
+  t.mock.timers.runAll();
+  t.mock.timers.reset();
+});
+
+test("deleteComment refuses comments written by someone else - the exact same guard as editComment", async (t) => {
+  enableTimers(t);
+  process.env.CLICKUP_API_KEY = "test-key";
+  process.env.CLICKUP_TEAM_ID = "team1";
+
+  const { registerTaskToolsWrite } = await import("../tools/task-write-tools");
+  const { mockAgent } = setupClient([
+    ownComment({ user: { id: 99, username: "Someone Else" } }),
+  ]);
+  // No DELETE is intercepted: reaching the API at all would fail the test
+
+  const tools: Record<string, any> = {};
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
+
+  const result = await tools.deleteComment({ task_id: "task123", comment_id: "c1" });
+
+  const text = result.content[0].text;
+  assert.ok(/written by Someone Else \(user_id: 99\)/.test(text), text);
+
+  await mockAgent.close();
+  t.mock.timers.runAll();
+  t.mock.timers.reset();
+});
+
+test("deleteComment refuses comments outside the edit window", async (t) => {
+  enableTimers(t);
+  process.env.CLICKUP_API_KEY = "test-key";
+  process.env.CLICKUP_TEAM_ID = "team1";
+
+  const { registerTaskToolsWrite } = await import("../tools/task-write-tools");
+  const { mockAgent } = setupClient([
+    ownComment({ date: String(Date.now() - 30 * HOUR) }),
+  ]);
+  // No DELETE is intercepted: reaching the API at all would fail the test
+
+  const tools: Record<string, any> = {};
+  registerTaskToolsWrite(makeServerStub(tools), [{ user: { username: "me", id: 42 } }] as any);
+
+  const result = await tools.deleteComment({ task_id: "task123", comment_id: "c1" });
+
+  const text = result.content[0].text;
+  assert.ok(/outside the 24 hour edit window/.test(text), text);
+
+  await mockAgent.close();
+  t.mock.timers.runAll();
+  t.mock.timers.reset();
+});

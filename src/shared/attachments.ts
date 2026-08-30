@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import { readFile } from "fs/promises";
 import { basename, extname, isAbsolute, resolve } from "path";
 import { CONFIG } from "./config";
-import { ClickUpAccount } from "./accounts";
+import { authedFetch, ClickUpAccount } from "./accounts";
 import { parseDataUri } from "./data-uri";
 import { detectMimeTypeFromBuffer } from "./image-processing";
 
@@ -224,10 +224,9 @@ export async function uploadTaskAttachment(
 ): Promise<ClickUpUploadedAttachment> {
   const { body, contentType } = buildMultipartBody(filename, bytes, mimeType);
 
-  const response = await fetch(`https://api.clickup.com/api/v2/task/${taskId}/attachment`, {
+  const response = await authedFetch(account, `https://api.clickup.com/api/v2/task/${taskId}/attachment`, {
     method: "POST",
     headers: {
-      Authorization: account.apiKey,
       "Content-Type": contentType,
     },
     body,

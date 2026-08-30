@@ -1,7 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { ACCOUNTS, ClickUpAccount, cuFetch, getRoute, registerRoute } from "../shared/accounts";
-import { generateDocumentUrl, getSpaceDetails } from "../shared/utils";
+import Fuse from "fuse.js";
+import { ACCOUNTS, authedFetch, ClickUpAccount, cuFetch, getRoute, registerRoute } from "../shared/accounts";
+import { generateDocumentUrl, getSpaceDetails, performMultiTermSearch } from "../shared/utils";
 
 /**
  * Helper function to recursively extract all pages from nested page structure
@@ -85,6 +86,105 @@ async function resolveParentAccount(
   return { account: ACCOUNTS[0], usedFallback: true };
 }
 
+// Cache for the per-account doc listing used by searchDocuments. Keyed by teamId, and
+// caches the PROMISE (not the resolved array) so concurrent searchDocuments calls that
+// land before the first request finishes share it instead of each firing their own.
+const docListingCache = new Map<string, Promise<any[]>>();
+
+/**
+ * Lists every doc visible to one account, tagging each with the account that owns it
+ * (both for display and so results can registerRoute() themselves).
+ *
+ * There is no server-side text search on this endpoint, so searchDocuments matches
+ * client-side over this listing. Capped at 2 pages (200 docs) per account to keep the
+ * fan-out bounded against the shared 100 req/min budget.
+ */
+function getDocumentListing(account: ClickUpAccount): Promise<any[]> {
+  const cached = docListingCache.get(account.teamId);
+  if (cached) {
+    return cached;
+  }
+
+  const fetchPromise = (async (): Promise<any[]> => {
+    const docs: any[] = [];
+    let cursor: string | undefined;
+
+    for (let page = 0; page < 2; page++) {
+      const params = new URLSearchParams({ limit: '100' });
+      if (cursor) {
+        params.set('next_cursor', cursor);
+      }
+
+      const routeKey = `doc-list:${account.teamId}`;
+      registerRoute(routeKey, account);
+      const response = await cuFetch(
+        (acc) => `https://api.clickup.com/api/v3/workspaces/${acc.teamId}/docs?${params}`,
+        undefined,
+        routeKey
+      );
+
+      if (!response.ok) {
+        console.error(`Error listing docs for workspace ${account.name} (team_id: ${account.teamId}): ${response.status} ${response.statusText}`);
+        break;
+      }
+
+      const data = await response.json();
+      const pageDocs: any[] = Array.isArray(data.docs) ? data.docs : [];
+      pageDocs.forEach((doc) => { doc._account = account; });
+      docs.push(...pageDocs);
+
+      cursor = data.next_cursor;
+      if (!cursor) {
+        break;
+      }
+    }
+
+    return docs;
+  })();
+
+  docListingCache.set(account.teamId, fetchPromise);
+
+  // Auto-cleanup after 60 seconds - the ClickUp rate limit window this cache exists to
+  // protect resets on the same cadence. Guarded on promise identity: a failed fetch is
+  // evicted early (below) and immediately retried, so an unguarded timer from the
+  // failed attempt would evict the fresh entry and cut its TTL short.
+  const eviction = setTimeout(() => {
+    if (docListingCache.get(account.teamId) === fetchPromise) {
+      docListingCache.delete(account.teamId);
+      console.error(`Auto-cleaned doc listing cache for ${account.teamId}`);
+    }
+  }, 60000);
+
+  // A failure (e.g. a network blip) must not poison the cache for a whole minute - drop
+  // it right away so the next caller retries, and disarm the timer that has nothing left
+  // to clean up. The handler hangs off a derived promise, so callers awaiting the cached
+  // one still see the rejection.
+  fetchPromise.catch(() => {
+    clearTimeout(eviction);
+    if (docListingCache.get(account.teamId) === fetchPromise) {
+      docListingCache.delete(account.teamId);
+    }
+  });
+
+  return fetchPromise;
+}
+
+/**
+ * Fuse index over a doc listing, matching by name (primary) and id - same option shape
+ * as the space search index in shared/utils.ts.
+ */
+function createDocFuseIndex(docs: any[]): Fuse<any> {
+  return new Fuse(docs, {
+    keys: [
+      { name: 'name', weight: 0.7 },
+      { name: 'id', weight: 0.6 }
+    ],
+    includeScore: true,
+    threshold: 0.4,
+    minMatchCharLength: 1,
+  });
+}
+
 export function registerDocumentToolsRead(server: McpServer) {
   server.tool(
     "readDocument",
@@ -125,9 +225,7 @@ export function registerDocumentToolsRead(server: McpServer) {
         // The account is now known - reuse it directly for every follow-up call.
         const account = getRoute(`doc:${doc_id}`)!;
 
-        const pagesResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pageListing`, {
-          headers: { Authorization: account.apiKey },
-        });
+        const pagesResponse = await authedFetch(account, `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pageListing`);
 
         if (!pagesResponse.ok) {
           throw new Error(`Error fetching pages: ${pagesResponse.status} ${pagesResponse.statusText}`);
@@ -181,9 +279,7 @@ export function registerDocumentToolsRead(server: McpServer) {
         }
 
         // Get the specific page content
-        const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pages/${targetPage.id}`, {
-          headers: { Authorization: account.apiKey },
-        });
+        const pageResponse = await authedFetch(account, `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pages/${targetPage.id}`);
 
         if (!pageResponse.ok) {
           throw new Error(`Error fetching page content: ${pageResponse.status} ${pageResponse.statusText}`);
@@ -241,6 +337,101 @@ export function registerDocumentToolsRead(server: McpServer) {
             {
               type: "text",
               text: `Error reading document ${doc_id}: ${error instanceof Error ? error.message : 'Unknown error'}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  server.tool(
+    "searchDocuments",
+    [
+      "Searches documents by name across all configured workspaces - use this to discover a doc_id before calling readDocument.",
+      "There is no server-side text search for docs, so this fetches the doc listing and fuzzy-matches names client-side.",
+      "If no search terms are given, returns the most recently updated documents instead.",
+      "Returns doc_id, URL, and parent context for each hit - call readDocument with the doc_id to get its content."
+    ].join("\n"),
+    {
+      terms: z
+        .array(z.string())
+        .optional()
+        .describe("Search terms to fuzzy-match against document names. If omitted, returns the most recently updated documents."),
+      space_id: z
+        .string()
+        .optional()
+        .describe("Optional space ID to restrict results to documents parented directly under that space."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(50)
+        .optional()
+        .describe("Maximum number of documents to return (default 20).")
+    },
+    {
+      readOnlyHint: true
+    },
+    async ({ terms, space_id, limit }) => {
+      try {
+        const resultLimit = limit ?? 20;
+
+        const perAccount = await Promise.all(ACCOUNTS.map((account) => getDocumentListing(account)));
+        let allDocs: any[] = perAccount.flat();
+
+        if (space_id) {
+          allDocs = allDocs.filter((doc) => doc.parent?.id === space_id);
+        }
+
+        let matchingDocs: any[];
+        if (!terms || terms.length === 0) {
+          matchingDocs = [...allDocs].sort((a, b) => {
+            const aUpdated = parseInt(a.date_updated || a.date_created || '0');
+            const bUpdated = parseInt(b.date_updated || b.date_created || '0');
+            return bUpdated - aUpdated;
+          });
+        } else {
+          const searchIndex = createDocFuseIndex(allDocs);
+          matchingDocs = await performMultiTermSearch(searchIndex, terms);
+        }
+
+        matchingDocs = matchingDocs.slice(0, resultLimit);
+
+        if (matchingDocs.length === 0) {
+          return {
+            content: [{ type: "text", text: "No documents found matching the search criteria." }],
+          };
+        }
+
+        // Every returned doc's account is known - register it so a follow-up
+        // readDocument routes straight to the right workspace without probing.
+        matchingDocs.forEach((doc) => {
+          if (doc.id && doc._account) {
+            registerRoute(`doc:${doc.id}`, doc._account);
+          }
+        });
+
+        const lines = matchingDocs.map((doc) => {
+          const account: ClickUpAccount = doc._account;
+          const workspaceLabel = ACCOUNTS.length > 1 ? ` [Workspace: ${account.name} (team_id: ${account.teamId})]` : '';
+          const parentLabel = doc.parent?.id ? ` (parent_id: ${doc.parent.id}, parent_type: ${doc.parent.type})` : '';
+          return `📄 ${doc.name} (doc_id: ${doc.id})${workspaceLabel}${parentLabel}\n   URL: ${generateDocumentUrl(doc.id, account.teamId)}`;
+        });
+
+        return {
+          content: [{
+            type: "text",
+            text: `Found ${matchingDocs.length} document(s):\n\n${lines.join('\n')}\n\nUse readDocument with a doc_id above to read its content.`
+          }],
+        };
+
+      } catch (error) {
+        console.error('Error searching documents:', error);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error searching documents: ${error instanceof Error ? error.message : 'Unknown error'}`,
             },
           ],
         };
@@ -445,12 +636,9 @@ export function registerDocumentToolsWrite(server: McpServer) {
             }
           };
 
-          const docResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs`, {
+          const docResponse = await authedFetch(account, `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs`, {
             method: 'POST',
-            headers: {
-              Authorization: account.apiKey,
-              'Content-Type': 'application/json',
-            },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(docRequestBody),
           });
 
@@ -469,12 +657,9 @@ export function registerDocumentToolsWrite(server: McpServer) {
             content: content || '',
           };
 
-          const pageResponse = await fetch(`https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${newDocId}/pages`, {
+          const pageResponse = await authedFetch(account, `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${newDocId}/pages`, {
             method: 'POST',
-            headers: {
-              Authorization: account.apiKey,
-              'Content-Type': 'application/json',
-            },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(pageRequestBody),
           });
 
