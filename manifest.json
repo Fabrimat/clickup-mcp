@@ -119,6 +119,10 @@
       "description": "Update an existing document page's content and/or name. Requires both doc_id and page_id from readDocument. Supports append mode to add content without overwriting."
     },
     {
+      "name": "editDocumentPage",
+      "description": "Apply targeted edits to an existing document page via find/replace, heading-based section replacement/append/deletion, or dry-run preview. Atomic by design: missing anchors, ambiguous matches, or validation errors abort without writing. Takes 2 API calls per invocation (fresh read + write)."
+    },
+    {
       "name": "createDocumentOrPage",
       "description": "Create a new document with its first page (using space_id or list_id), add a page to an existing document (using doc_id), or create a sub-page (using doc_id and parent_page_id). Supports markdown content."
     },

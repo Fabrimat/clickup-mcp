@@ -92,6 +92,7 @@ Turn natural language into powerful ClickUp actions:
 ### 📋 **Task & Document Management**
 - Create and update tasks with markdown descriptions
 - Create, read, and update documents and pages
+- Apply targeted edits to document pages via find/replace or heading-based section operations
 - Add comments and collaborate with team members
 - Manage priorities, due dates, assignees, and tags
 - Handle time estimates and custom field values
@@ -384,6 +385,7 @@ The ClickUp MCP supports three operational modes to balance functionality, secur
 | `readDocument`         |      ❌       |  ✅   |   ✅   | Get document details, page structure, and content with navigation                       |
 | `searchDocuments`      |      ❌       |  ✅   |   ✅   | Search documents by name and space with fuzzy matching and space filtering              |
 | `updateDocumentPage`   |      ❌       |  ❌   |   ✅   | Update existing page content or name with replace/append modes                          |
+| `editDocumentPage`     |      ❌       |  ❌   |   ✅   | Apply targeted edits (find/replace, section updates) to existing pages atomically       |
 | `createDocumentOrPage` |      ❌       |  ❌   |   ✅   | Create new documents with first page, or add pages/sub-pages to existing documents      |
 
 ### Setting the Mode

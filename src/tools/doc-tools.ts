@@ -185,6 +185,393 @@ function createDocFuseIndex(docs: any[]): Fuse<any> {
   });
 }
 
+// ---------------------------------------------------------------------------
+// editDocumentPage engine: pure string transforms only (no HTTP, no globals) so it can be
+// unit-tested without MockAgent. The tool handler below does the single GET + single PUT
+// and hands the page's markdown through here.
+// ---------------------------------------------------------------------------
+
+export interface DocumentEdit {
+  find?: string;
+  heading?: string;
+  replace?: string;
+  append?: string;
+  delete_section?: boolean;
+  all?: boolean;
+}
+
+export interface DocumentEditResult {
+  /** 0-based index into the edits array this result belongs to. */
+  index: number;
+  summary: string;
+  /** 1-based line where the change starts. */
+  line: number;
+  linesRemoved: number;
+  linesAdded: number;
+  /** Sub-headings inside a replaced/removed section body; always 0 for find/replace edits. */
+  subHeadingsRemoved: number;
+}
+
+function normalizeNewlines(text: string): string {
+  return text.replace(/\r\n/g, '\n');
+}
+
+/** Splits replacement/append text into lines - "" means zero lines (nothing to insert). */
+function linesOf(text: string): string[] {
+  return text.length === 0 ? [] : text.split('\n');
+}
+
+function lineSpan(text: string): number {
+  return text.length === 0 ? 0 : text.split('\n').length;
+}
+
+function lineNumberAt(content: string, charIndex: number): number {
+  return 1 + (content.slice(0, charIndex).match(/\n/g) || []).length;
+}
+
+function truncateForMessage(text: string, max = 80): string {
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+
+interface HeadingInfo {
+  level: number;
+  text: string;
+  lineIndex: number;
+}
+
+/**
+ * Strips the trailing "#"s an ATX heading may be closed with, plus surrounding whitespace.
+ * Per CommonMark, a closing sequence must be preceded by a space/tab - "## C#" has no
+ * closing sequence (the "#" is part of the text), while "## Title ##" does.
+ */
+function stripHeadingText(raw: string): string {
+  return raw.replace(/[ \t]+#+[ \t]*$/, '').trimEnd();
+}
+
+/**
+ * Finds every ATX heading (`#` at column 0) outside fenced code blocks. Setext
+ * (underline-style) headings are deliberately not recognized - the tool description says so.
+ * A fence only closes on a line starting with the SAME marker character (``` vs ~~~); an
+ * unclosed fence swallows the rest of the document, so nothing after it can be a heading.
+ * ponytail: the fence match is a prefix check, not full CommonMark fence matching - a 4-backtick
+ * fence closed early by a 3-backtick line, or a fence indented 1-3 spaces, aren't handled.
+ * ClickUp's markdown export emits neither; tighten this (backtick-run length + indent) if a
+ * page ever does.
+ */
+function parseHeadings(lines: string[]): HeadingInfo[] {
+  const headings: HeadingInfo[] = [];
+  let fenceChar: string | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^(```|~~~)/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0];
+      fenceChar = fenceChar === marker ? null : (fenceChar ?? marker);
+      continue;
+    }
+    if (fenceChar !== null) {
+      continue;
+    }
+
+    const headingMatch = line.match(/^(#{1,6})[ \t]+(.*)$/);
+    if (headingMatch) {
+      headings.push({
+        level: headingMatch[1].length,
+        text: stripHeadingText(headingMatch[2]),
+        lineIndex: i,
+      });
+    }
+  }
+
+  return headings;
+}
+
+function parseHeadingQuery(raw: string): { level: number | null; text: string } {
+  const match = raw.match(/^(#{1,6})[ \t]*(.*)$/);
+  if (match) {
+    return { level: match[1].length, text: stripHeadingText(match[2]) };
+  }
+  return { level: null, text: stripHeadingText(raw) };
+}
+
+/**
+ * Resolves a caller-supplied `heading` value to exactly one heading in the document.
+ * Comparison is case-insensitive on the raw (NOT markdown-normalized) trimmed text - see
+ * the tool description. A leading "#" run in the query constrains the level, which is the
+ * escape hatch for a heading text that exists at more than one level.
+ */
+function resolveHeading(headings: HeadingInfo[], rawQuery: string, editIndex: number): HeadingInfo {
+  const { level, text } = parseHeadingQuery(rawQuery);
+  const needle = text.trim().toLowerCase();
+  let candidates = headings.filter((h) => h.text.trim().toLowerCase() === needle);
+  if (level !== null) {
+    candidates = candidates.filter((h) => h.level === level);
+  }
+
+  const headingRef = (h: HeadingInfo) => `${'#'.repeat(h.level)} ${h.text}`;
+  const describe = (h: HeadingInfo) => `${headingRef(h)} (line ${h.lineIndex + 1})`;
+
+  if (candidates.length === 0) {
+    const available = headings.length > 0
+      ? headings.map(describe).join('; ')
+      : 'the document has no headings';
+    throw new Error(`edits[${editIndex}]: heading not found: ${JSON.stringify(rawQuery)}. Available headings: ${available}`);
+  }
+
+  if (candidates.length > 1) {
+    throw new Error(
+      `edits[${editIndex}]: heading "${rawQuery}" is ambiguous - matches: ${candidates.map(describe).join('; ')}. ` +
+      `Prefix "#" characters to pick a level, e.g. "${headingRef(candidates[0])}".`
+    );
+  }
+
+  return candidates[0];
+}
+
+/**
+ * A section's body is every line after the heading up to (excluding) the next heading
+ * whose level is <= the target's - so nested sub-headings are part of the body. Returns
+ * `nextHeadingIndex: null` (bodyEnd = end of document) when the section runs to EOF.
+ */
+function sectionBounds(
+  headings: HeadingInfo[],
+  target: HeadingInfo,
+  totalLines: number
+): { bodyEnd: number; nextHeadingIndex: number | null } {
+  const targetIdx = headings.indexOf(target);
+  for (let i = targetIdx + 1; i < headings.length; i++) {
+    if (headings[i].level <= target.level) {
+      return { bodyEnd: headings[i].lineIndex, nextHeadingIndex: headings[i].lineIndex };
+    }
+  }
+  return { bodyEnd: totalLines, nextHeadingIndex: null };
+}
+
+/**
+ * Purely literal find/replace - never regex, and never String.prototype.replace (which
+ * treats "$&"/"$1" in the replacement as back-reference syntax). split().join() keeps a
+ * literal "$" in `replace` completely literal.
+ */
+function applyFindReplace(
+  content: string,
+  edit: DocumentEdit,
+  index: number
+): { content: string; result: DocumentEditResult } {
+  const find = edit.find!;
+  const replace = edit.replace!;
+
+  const positions: number[] = [];
+  for (let from = content.indexOf(find); from !== -1; from = content.indexOf(find, from + find.length)) {
+    positions.push(from);
+  }
+
+  if (positions.length === 0) {
+    throw new Error(`edits[${index}]: find text not found: ${JSON.stringify(truncateForMessage(find))}`);
+  }
+  if (positions.length > 1 && !edit.all) {
+    throw new Error(
+      `edits[${index}]: find text matches ${positions.length} times - pass "all: true" to replace every occurrence, or extend "find" to a longer, unique snippet`
+    );
+  }
+
+  const occurrences = edit.all ? positions.length : 1;
+  const line = lineNumberAt(content, positions[0]);
+  const newContent = edit.all
+    ? content.split(find).join(replace)
+    : content.slice(0, positions[0]) + replace + content.slice(positions[0] + find.length);
+
+  return {
+    content: newContent,
+    result: {
+      index,
+      summary: occurrences > 1
+        ? `find/replace, ${occurrences} occurrences, first at line ${line}`
+        : `find/replace, 1 occurrence at line ${line}`,
+      line,
+      linesRemoved: lineSpan(find) * occurrences,
+      linesAdded: lineSpan(replace) * occurrences,
+      subHeadingsRemoved: 0,
+    },
+  };
+}
+
+/**
+ * The three `heading`-scoped ops share resolution: find the one matching heading, work out
+ * its body's line range, then replace / append-to / delete that body. Operating on a line
+ * array (rather than raw string splicing) is what guarantees a replacement or appended
+ * block can never glue onto the following heading line, with or without a trailing newline.
+ */
+function applyHeadingEdit(
+  content: string,
+  edit: DocumentEdit,
+  index: number
+): { content: string; result: DocumentEditResult } {
+  const lines = content.split('\n');
+  const headings = parseHeadings(lines);
+  const target = resolveHeading(headings, edit.heading!, index);
+  const bodyStart = target.lineIndex + 1;
+  const { bodyEnd, nextHeadingIndex } = sectionBounds(headings, target, lines.length);
+  const subHeadingsRemoved = headings.filter((h) => h.lineIndex >= bodyStart && h.lineIndex < bodyEnd).length;
+  const line = target.lineIndex + 1;
+  const ref = `${'#'.repeat(target.level)} ${target.text}`;
+
+  if (edit.delete_section) {
+    const removed = bodyEnd - target.lineIndex;
+    const newLines = [...lines.slice(0, target.lineIndex), ...lines.slice(bodyEnd)];
+    return {
+      content: newLines.join('\n'),
+      result: {
+        index,
+        summary: `heading delete_section: "${ref}", removed ${removed} line(s) at line ${line}`,
+        line,
+        linesRemoved: removed,
+        linesAdded: 0,
+        subHeadingsRemoved,
+      },
+    };
+  }
+
+  const oldBody = lines.slice(bodyStart, bodyEnd);
+
+  if (edit.replace !== undefined) {
+    const newBody = linesOf(edit.replace);
+    const newLines = [...lines.slice(0, bodyStart), ...newBody, ...lines.slice(bodyEnd)];
+    return {
+      content: newLines.join('\n'),
+      result: {
+        index,
+        summary: `heading replace: "${ref}", body replaced at line ${line}`,
+        line,
+        linesRemoved: oldBody.length,
+        linesAdded: newBody.length,
+        subHeadingsRemoved,
+      },
+    };
+  }
+
+  // append: lands after the last non-blank body line; when a heading follows, exactly one
+  // blank line is preserved between the new content and that heading. If the body is
+  // entirely blank, the appended text becomes the whole body (plus that separating blank line).
+  const appendLines = linesOf(edit.append!);
+  let lastContentIdx = -1;
+  for (let i = oldBody.length - 1; i >= 0; i--) {
+    if (oldBody[i].trim() !== '') {
+      lastContentIdx = i;
+      break;
+    }
+  }
+  const kept = lastContentIdx === -1 ? [] : oldBody.slice(0, lastContentIdx + 1);
+  const newBody = nextHeadingIndex !== null ? [...kept, ...appendLines, ''] : [...kept, ...appendLines];
+  const newLines = [...lines.slice(0, bodyStart), ...newBody, ...lines.slice(bodyEnd)];
+
+  return {
+    content: newLines.join('\n'),
+    result: {
+      index,
+      summary: `heading append: "${ref}", appended after line ${line}`,
+      line,
+      linesRemoved: oldBody.length,
+      linesAdded: newBody.length,
+      subHeadingsRemoved,
+    },
+  };
+}
+
+/**
+ * Applies find/replace and heading-scoped edits to a document page's markdown, in array
+ * order, each edit seeing the previous edit's output (the standard file-edit-tool
+ * convention). Throws on the first invalid or unresolved edit and mutates nothing in that
+ * case - the editDocumentPage tool relies on this for an all-or-nothing write.
+ */
+export function applyDocumentEdits(
+  content: string,
+  edits: DocumentEdit[]
+): { content: string; results: DocumentEditResult[] } {
+  if (!edits || edits.length === 0) {
+    throw new Error('edits: at least one edit is required');
+  }
+
+  // Shape validation for every edit up front, before any content is touched - a later
+  // edit's invalid shape must not leave earlier edits half-applied.
+  edits.forEach((edit, i) => {
+    const hasFind = edit.find !== undefined;
+    const hasHeading = edit.heading !== undefined;
+    if (hasFind === hasHeading) {
+      throw new Error(`edits[${i}]: provide exactly one of "find" or "heading"`);
+    }
+
+    if (hasFind) {
+      if (edit.find!.length === 0) {
+        throw new Error(`edits[${i}]: "find" must not be empty`);
+      }
+      if (typeof edit.replace !== 'string') {
+        throw new Error(`edits[${i}]: "find" requires a "replace" string (use "" to delete the match)`);
+      }
+      if (edit.append !== undefined || edit.delete_section !== undefined) {
+        throw new Error(`edits[${i}]: "append" and "delete_section" are not allowed together with "find" - use "replace"`);
+      }
+    } else {
+      if (edit.all !== undefined) {
+        throw new Error(`edits[${i}]: "all" is only valid together with "find"`);
+      }
+      const opCount = [edit.replace !== undefined, edit.append !== undefined, edit.delete_section !== undefined]
+        .filter(Boolean).length;
+      if (opCount !== 1) {
+        throw new Error(`edits[${i}]: with "heading", provide exactly one of "replace", "append", or "delete_section"`);
+      }
+      if (edit.replace !== undefined && typeof edit.replace !== 'string') {
+        throw new Error(`edits[${i}]: "replace" must be a string`);
+      }
+      if (edit.append !== undefined && typeof edit.append !== 'string') {
+        throw new Error(`edits[${i}]: "append" must be a string`);
+      }
+      if (edit.delete_section !== undefined && edit.delete_section !== true) {
+        throw new Error(`edits[${i}]: "delete_section" must be true`);
+      }
+    }
+  });
+
+  // CRLF -> LF, on the content AND every string payload, so a find written with "\n"
+  // matches content that arrived as "\r\n" and a mixed-line-ending PUT is impossible.
+  let current = normalizeNewlines(content);
+  const results: DocumentEditResult[] = [];
+
+  edits.forEach((rawEdit, i) => {
+    const edit: DocumentEdit = {
+      find: rawEdit.find !== undefined ? normalizeNewlines(rawEdit.find) : undefined,
+      heading: rawEdit.heading !== undefined ? normalizeNewlines(rawEdit.heading) : undefined,
+      replace: rawEdit.replace !== undefined ? normalizeNewlines(rawEdit.replace) : undefined,
+      append: rawEdit.append !== undefined ? normalizeNewlines(rawEdit.append) : undefined,
+      delete_section: rawEdit.delete_section,
+      all: rawEdit.all,
+    };
+
+    const { content: next, result } = edit.find !== undefined
+      ? applyFindReplace(current, edit, i)
+      : applyHeadingEdit(current, edit, i);
+
+    current = next;
+    results.push(result);
+  });
+
+  if (current.trim().length === 0) {
+    throw new Error(
+      'edits: the result would be empty or whitespace-only - if that is intentional, use updateDocumentPage for a deliberate full replacement'
+    );
+  }
+
+  return { content: current, results };
+}
+
+/** A short excerpt around a result's line, for dry_run previews (never the whole page). */
+function contextSnippet(content: string, aroundLine: number, radius = 2): string {
+  const lines = content.split('\n');
+  const start = Math.max(0, aroundLine - 1 - radius);
+  const end = Math.min(lines.length, aroundLine - 1 + radius + 1);
+  return lines.slice(start, end).map((text, i) => `  ${start + i + 1}| ${text}`).join('\n');
+}
+
 export function registerDocumentToolsRead(server: McpServer) {
   server.tool(
     "readDocument",
@@ -447,6 +834,7 @@ export function registerDocumentToolsWrite(server: McpServer) {
       "Updates an existing document page's content and/or name.",
       "Use this when you have both doc_id and page_id from readDocument.",
       "Content is in markdown format and can be replaced or appended.",
+      "For a targeted change to just part of a page (a find/replace or a single heading's section), prefer editDocumentPage instead - same 2 API calls, without resending the whole page content.",
       "Always reference documents by their URLs when sharing with users."
     ].join("\n"),
     {
@@ -547,6 +935,153 @@ export function registerDocumentToolsWrite(server: McpServer) {
             {
               type: "text",
               text: `Error updating page: ${error instanceof Error ? error.message : 'Unknown error'}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  server.tool(
+    "editDocumentPage",
+    [
+      "Applies one or more targeted edits to an existing document page instead of re-sending the whole page content. Costs 2 API calls per call (1 GET + 1 PUT), no matter how many edits are passed.",
+      "Each edit targets its change with exactly one of \"find\" (literal text, never a regex) or \"heading\" (a markdown section).",
+      "find/replace: \"find\" must match exactly once unless \"all: true\" is set; \"replace\" is required (\"\" deletes the match).",
+      "heading ops: \"heading\" resolves to one ATX heading (\"# Title\" at the start of a line, outside fenced code blocks - Setext/underline-style headings are not supported), then exactly one of \"replace\" (replaces the section's body, keeping the heading), \"append\" (adds text after the section's last non-blank line - since the body includes any sub-sections, that lands after them too, right before the next same-or-higher-level heading or EOF; to insert before a sub-section, target that sub-heading directly), or \"delete_section: true\" (removes the heading and its whole body, including sub-sections).",
+      "Heading text is matched case-insensitively against the raw text after the leading \"#\"s and trailing \"#\"s, with NO markdown normalization - a heading written as \"## **Bold** title\" must be addressed as \"**Bold** title\". If a heading's text exists at more than one level, prefix \"heading\" with the right number of \"#\"s to disambiguate (e.g. \"### Notes\" vs \"## Notes\").",
+      "Edits are applied in the order given, each one seeing the previous edit's result. If ANY edit fails - an unmatched or ambiguous find/heading, or an invalid field combination - the ENTIRE call fails and NOTHING is written, so it is always safe to attempt.",
+      "This tool does its own fresh read of the page before editing, so a \"find\" copied from an older readDocument (or a previous editDocumentPage call) fails loudly on a stale anchor instead of silently corrupting the page.",
+      "Caveat: the page is round-tripped through markdown (exported as markdown, edited, re-imported), so ClickUp-specific blocks (banners/callouts, synced blocks, columns, toggles, embeds) may be simplified even in sections no edit touched.",
+      "Set dry_run: true to preview what each edit would do (with a little surrounding context) without writing anything.",
+      "For a deliberate full rewrite of a page's content, use updateDocumentPage instead."
+    ].join("\n"),
+    {
+      doc_id: z
+        .string()
+        .min(1)
+        .describe("The document ID containing the page (from readDocument)"),
+      page_id: z
+        .string()
+        .min(1)
+        .describe("The page ID to edit (from readDocument)"),
+      edits: z
+        .array(z.object({
+          find: z
+            .string()
+            .optional()
+            .describe("Literal text to find (never a regex). Exactly one of \"find\" or \"heading\" is required per edit."),
+          heading: z
+            .string()
+            .optional()
+            .describe("A markdown heading to target, e.g. \"Notes\" or \"## Notes\" to constrain the level when the text is ambiguous. Matched case-insensitively against the raw heading text (no markdown normalization). ATX headings only, outside fenced code blocks."),
+          replace: z
+            .string()
+            .optional()
+            .describe("With \"find\": the literal replacement text (\"\" deletes the match). With \"heading\": replaces the section's body, keeping the heading line."),
+          append: z
+            .string()
+            .optional()
+            .describe("Only with \"heading\": text appended after the section's last non-blank body line - since the body includes any sub-sections, this lands after them too, right before the next same-or-higher-level heading. To insert before a sub-section, target that sub-heading directly."),
+          delete_section: z
+            .boolean()
+            .optional()
+            .describe("Only with \"heading\": set true to remove the heading line and its entire body, including sub-sections."),
+          all: z
+            .boolean()
+            .optional()
+            .describe("Only with \"find\": replace every occurrence instead of requiring exactly one match."),
+        }))
+        .min(1)
+        .describe("One or more edits, applied in order - each edit sees the previous edit's result. If any edit fails, the whole call fails and nothing is written."),
+      dry_run: z
+        .boolean()
+        .optional()
+        .describe("If true, reports what each edit would do (with surrounding context) without writing anything. Default false."),
+    },
+    {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+    },
+    async ({ doc_id, page_id, edits, dry_run }) => {
+      try {
+        // A GET is safe to retry across accounts, so this both resolves the owning account
+        // and fetches the page in one call - same pattern as readDocument. content_format is
+        // spelled out so the edits below always see markdown, never ClickUp's native blocks.
+        const pageResponse = await cuFetch(
+          (account) => `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pages/${page_id}?content_format=text%2Fmd`,
+          undefined,
+          `doc:${doc_id}`
+        );
+
+        if (!pageResponse.ok) {
+          throw new Error(`Error fetching page: ${pageResponse.status} ${pageResponse.statusText}`);
+        }
+
+        const account = getRoute(`doc:${doc_id}`)!;
+        const pageData = await pageResponse.json();
+        const originalContent: string = pageData.content ?? "";
+
+        // Any validation or anchor error throws here, before any write is attempted.
+        const { content: editedContent, results } = applyDocumentEdits(originalContent, edits);
+
+        const workspaceLine = ACCOUNTS.length > 1 ? `\nWorkspace: ${account.name} (team_id: ${account.teamId})` : '';
+        const pageUrl = generateDocumentUrl(doc_id, account.teamId, page_id);
+        const editLines = results.map((r) =>
+          `${r.index}: ${r.summary} (-${r.linesRemoved}/+${r.linesAdded} lines${r.subHeadingsRemoved ? `, ${r.subHeadingsRemoved} sub-heading(s) removed` : ''})`
+        );
+
+        if (dry_run) {
+          const preview = results.map((r, i) => `${editLines[i]}\n${contextSnippet(editedContent, r.line)}`);
+          return {
+            content: [{
+              type: "text",
+              text: `🔍 Dry run for "${pageData.name}" (page_id: ${page_id}) - nothing written.${workspaceLine}\n\n${preview.join('\n\n')}`
+            }],
+          };
+        }
+
+        if (editedContent === originalContent.replace(/\r\n/g, '\n')) {
+          return {
+            content: [{
+              type: "text",
+              text: `No changes - the edits produced content identical to the current page. Nothing was written.`
+            }],
+          };
+        }
+
+        const putResponse = await authedFetch(account, `https://api.clickup.com/api/v3/workspaces/${account.teamId}/docs/${doc_id}/pages/${page_id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            content: editedContent,
+            content_edit_mode: 'replace',
+            content_format: 'text/md',
+          }),
+        });
+
+        if (!putResponse.ok) {
+          const errorText = await putResponse.text();
+          throw new Error(`Error updating page: ${putResponse.status} ${putResponse.statusText}. ${errorText}`);
+        }
+
+        const netDelta = results.reduce((sum, r) => sum + r.linesAdded - r.linesRemoved, 0);
+
+        return {
+          content: [{
+            type: "text",
+            text: `✅ Successfully edited page "${pageData.name}" (page_id: ${page_id})${workspaceLine}\n\n${editLines.join('\n')}\n\nNet line delta: ${netDelta >= 0 ? '+' : ''}${netDelta}\nPage URL: ${pageUrl}\n\n⚠️ Content was round-tripped through markdown - ClickUp-specific blocks (banners, synced blocks, columns, toggles, embeds) may have been simplified even outside the edited sections.`
+          }],
+        };
+
+      } catch (error) {
+        console.error('Error editing document page:', error);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error editing page: ${error instanceof Error ? error.message : 'Unknown error'}`,
             },
           ],
         };
