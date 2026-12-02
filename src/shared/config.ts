@@ -191,8 +191,9 @@ export const CONFIG = {
     min: 1,
     expectation: "Expected a positive number of seconds.",
   }),
-  // Hard cap on live sessions; the least recently used idle session is closed to make room.
-  httpMaxSessions: parseNumericEnv("CLICKUP_MCP_MAX_SESSIONS", 32, {
+  // Hard cap on live sessions; the least recently used one without an open stream is
+  // closed first to make room.
+  httpMaxSessions: parseNumericEnv("CLICKUP_MCP_MAX_SESSIONS", 64, {
     min: 1,
     expectation: "Expected a positive number of sessions.",
   }),
