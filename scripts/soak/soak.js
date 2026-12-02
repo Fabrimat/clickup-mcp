@@ -8,7 +8,8 @@
 // Usage: npm run build && node scripts/soak/soak.js [--sessions 3000] [--sample-every 250]
 //        [--delete-ratio 0] [--calls 3] [--concurrency 4] [--pace-ms 0] [--no-list]
 //        [--env KEY=VALUE,KEY2=VALUE] [--max-heap-growth-mb N] [--max-rss-mb N]
-//        [--docker IMAGE] [--pings N]
+//        [--docker IMAGE] [--pings N] [--idle-seconds N]
+// --idle-seconds N samples once more after N quiet seconds (V8 shrinks its heap when idle).
 // --pings N adds a second phase: one long-lived session receiving N pings (one tool
 // call every 50), like MetaMCP's pooled session pinged every 60s for weeks.
 // Without --docker the server runs as a local node process (forced GC before each
@@ -37,6 +38,7 @@ const MAX_RSS_MB = arg("max-rss-mb") ? Number(arg("max-rss-mb")) : undefined;
 const PACE_MS = Number(arg("pace-ms", 0));
 const DOCKER_IMAGE = arg("docker");
 const PINGS = Number(arg("pings", 0));
+const IDLE_SECONDS = Number(arg("idle-seconds", 0));
 const EXTRA_ENV = (arg("env", "") || "").split(",").filter(Boolean).map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]);
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -223,6 +225,13 @@ async function main() {
     };
   }
 
+  let idleSample;
+  if (IDLE_SECONDS > 0) {
+    await new Promise((r) => setTimeout(r, IDLE_SECONDS * 1000));
+    idleSample = await sample(SESSIONS);
+    console.error(`after ${IDLE_SECONDS}s idle: rss=${mb(idleSample.procRss)}MiB heapUsed=${mb(idleSample.heapUsed)}MiB heapTotal=${mb(idleSample.heapTotal)}MiB`);
+  }
+
   const first = samples[0];
   const last = samples[samples.length - 1];
   // Growth is measured from the first post-warmup sample so one-time lazy init
@@ -244,6 +253,7 @@ async function main() {
     heapGrowthAfterWarmupMiB: Number(mb(last.heapUsed - warm.heapUsed)),
     heapPerSessionKiB: Number(((last.heapUsed - warm.heapUsed) / Math.max(1, SESSIONS - (warm.sessions || 0)) / 1024).toFixed(2)),
     ...(pingSummary ? { longSession: pingSummary } : {}),
+    ...(idleSample ? { idleSeconds: IDLE_SECONDS, rssAfterIdleMiB: Number(mb(idleSample.procRss)) } : {}),
   };
   console.log(JSON.stringify(summary, null, 2));
   if (DOCKER_IMAGE) {
