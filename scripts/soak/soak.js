@@ -10,6 +10,14 @@
 //        [--env KEY=VALUE,KEY2=VALUE] [--max-heap-growth-mb N] [--max-rss-mb N]
 //        [--docker IMAGE] [--pings N] [--idle-seconds N]
 // --idle-seconds N samples once more after N quiet seconds (V8 shrinks its heap when idle).
+// --sse: every session opens the standalone GET stream SDK clients keep open, and drops
+//   it (socket destroyed) when the session is abandoned.
+// --keep-open N: the first N sessions keep their GET stream open until the end (cost of
+//   live sessions).
+// --pooled-ping-ms MS: one extra session with a GET stream is pinged every MS during the
+//   run, like MetaMCP's pooled connection (60000 in production).
+// --capture FILE: writes the first session's initialize, tools/list, prompts/list,
+//   resources/list and resources/templates/list responses to FILE (parity diffs).
 // --pings N adds a second phase: one long-lived session receiving N pings (one tool
 // call every 50), like MetaMCP's pooled session pinged every 60s for weeks.
 // Without --docker the server runs as a local node process (forced GC before each
@@ -39,6 +47,10 @@ const PACE_MS = Number(arg("pace-ms", 0));
 const DOCKER_IMAGE = arg("docker");
 const PINGS = Number(arg("pings", 0));
 const IDLE_SECONDS = Number(arg("idle-seconds", 0));
+const SSE = process.argv.includes("--sse");
+const KEEP_OPEN = Number(arg("keep-open", 0));
+const POOLED_PING_MS = Number(arg("pooled-ping-ms", 0));
+const CAPTURE = arg("capture");
 const EXTRA_ENV = (arg("env", "") || "").split(",").filter(Boolean).map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]);
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -124,11 +136,31 @@ async function main() {
     // does over months of real use instead of hitting the same entry every time.
     (n) => ({ name: "getTaskById", arguments: { id: `t${n.toString(36).padStart(7, "0")}` } }),
   ];
-  async function oneSession(n) {
-    const { res } = await rpc(undefined, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "soak", version: "1" } } });
-    const sid = res.headers.get("mcp-session-id");
+  const openStreams = [];
+  async function openStream(sid) {
+    const controller = new AbortController();
+    const res = await fetch(url, { method: "GET", headers: { Authorization: `Bearer ${TOKEN}`, Accept: "text/event-stream", "mcp-session-id": sid, "mcp-protocol-version": "2025-03-26" }, signal: controller.signal });
+    if (res.status !== 200) throw new Error(`GET stream: HTTP ${res.status}`);
+    res.body.pipeTo(new WritableStream()).catch(() => {});
+    return controller;
+  }
+  async function initSession(name) {
+    const init = await rpc(undefined, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" } } });
+    const sid = init.res.headers.get("mcp-session-id");
     if (!sid) throw new Error("no session id");
     await rpc(sid, { jsonrpc: "2.0", method: "notifications/initialized" });
+    return { sid, initText: init.text };
+  }
+  async function oneSession(n) {
+    const { sid, initText } = await initSession("soak");
+    const stream = SSE || n < KEEP_OPEN ? await openStream(sid) : undefined;
+    if (CAPTURE && n === 0) {
+      const capture = { initialize: JSON.parse(initText).result };
+      for (const method of ["tools/list", "prompts/list", "resources/list", "resources/templates/list"]) {
+        capture[method] = JSON.parse((await rpc(sid, { jsonrpc: "2.0", id: 100, method })).text);
+      }
+      fs.writeFileSync(CAPTURE, JSON.stringify(capture, null, 2));
+    }
     if (!process.argv.includes("--no-list")) await rpc(sid, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     if (PACE_MS) await new Promise((r) => setTimeout(r, PACE_MS));
     for (let i = 0; i < CALLS; i++) {
@@ -139,6 +171,10 @@ async function main() {
       if (reply.error || reply.result?.isError) {
         throw new Error(`${params.name} failed: ${JSON.stringify(reply.error || reply.result.content).slice(0, 300)}`);
       }
+    }
+    if (stream) {
+      if (n < KEEP_OPEN) openStreams.push(stream);
+      else stream.abort();
     }
     if (DELETE_RATIO > 0 && (n % Math.round(1 / DELETE_RATIO)) === 0) {
       await fetch(url, { method: "DELETE", headers: { ...baseHeaders, "mcp-session-id": sid } });
@@ -177,6 +213,17 @@ async function main() {
     throw new Error("no memory sample");
   }
 
+  let pooled;
+  let pooledErrors = 0;
+  if (POOLED_PING_MS > 0) {
+    const { sid } = await initSession("soak-pooled");
+    const stream = await openStream(sid);
+    const timer = setInterval(() => {
+      rpc(sid, { jsonrpc: "2.0", id: 1, method: "ping" }).catch((e) => { if (pooledErrors++ < 3) console.error(`pooled ping: ${e.message}`); });
+    }, POOLED_PING_MS);
+    pooled = { sid, stream, timer };
+  }
+
   const mb = (b) => (b / 1048576).toFixed(1);
   const samples = [];
   const started = Date.now();
@@ -195,7 +242,8 @@ async function main() {
     done = batchEnd;
     const s = await sample(done);
     samples.push(s);
-    console.error(`sessions=${done} rss=${mb(s.procRss)}MiB heapUsed=${mb(s.heapUsed)}MiB heapTotal=${mb(s.heapTotal)}MiB external=${mb(s.external)}MiB errors=${errors}`);
+    const spaces = s.spaces ? " " + Object.entries(s.spaces).map(([k, v]) => `${k}=${mb(v)}`).join(" ") : "";
+    console.error(`sessions=${done} rss=${mb(s.procRss)}MiB heapUsed=${mb(s.heapUsed)}MiB heapTotal=${mb(s.heapTotal)}MiB external=${mb(s.external)}MiB errors=${errors}${spaces}`);
   }
 
   let pingSummary;
@@ -225,6 +273,13 @@ async function main() {
     };
   }
 
+  if (pooled) {
+    clearInterval(pooled.timer);
+    if ((await rpc(pooled.sid, { jsonrpc: "2.0", id: 2, method: "ping" })).res.status !== 200) pooledErrors++;
+    pooled.stream.abort();
+  }
+  openStreams.forEach((stream) => stream.abort());
+
   let idleSample;
   if (IDLE_SECONDS > 0) {
     await new Promise((r) => setTimeout(r, IDLE_SECONDS * 1000));
@@ -253,6 +308,9 @@ async function main() {
     heapGrowthAfterWarmupMiB: Number(mb(last.heapUsed - warm.heapUsed)),
     heapPerSessionKiB: Number(((last.heapUsed - warm.heapUsed) / Math.max(1, SESSIONS - (warm.sessions || 0)) / 1024).toFixed(2)),
     ...(pingSummary ? { longSession: pingSummary } : {}),
+    ...(KEEP_OPEN ? { keptOpen: KEEP_OPEN } : {}),
+    ...(SSE ? { sse: true } : {}),
+    ...(pooled ? { pooledPingMs: POOLED_PING_MS, pooledErrors } : {}),
     ...(idleSample ? { idleSeconds: IDLE_SECONDS, rssAfterIdleMiB: Number(mb(idleSample.procRss)) } : {}),
   };
   console.log(JSON.stringify(summary, null, 2));
@@ -264,7 +322,7 @@ async function main() {
   fake.kill("SIGTERM");
   fs.rmSync(tmp, { recursive: true, force: true });
 
-  let failed = errors > 0;
+  let failed = errors > 0 || pooledErrors > 0;
   if (MAX_HEAP_GROWTH_MB !== undefined && summary.heapGrowthAfterWarmupMiB > MAX_HEAP_GROWTH_MB) {
     console.error(`FAIL: heap grew ${summary.heapGrowthAfterWarmupMiB} MiB after warmup (limit ${MAX_HEAP_GROWTH_MB})`);
     failed = true;
