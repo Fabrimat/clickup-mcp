@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer as createHttpServer, IncomingMessage, Server, ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
@@ -7,9 +8,15 @@ import { CONFIG } from "./config";
 
 const MCP_PATH = "/mcp";
 
-function sendJsonRpcError(res: ServerResponse, status: number, message: string, headers: Record<string, string> = {}) {
+function sendJsonRpcError(
+  res: ServerResponse,
+  status: number,
+  message: string,
+  headers: Record<string, string> = {},
+  code = -32000
+) {
   res.writeHead(status, { "Content-Type": "application/json", ...headers });
-  res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message }, id: null }));
+  res.end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
 }
 
 function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -55,20 +62,117 @@ function isAuthorized(req: IncomingMessage): boolean {
   });
 }
 
+interface Session {
+  transport: StreamableHTTPServerTransport;
+  server: McpServer;
+  lastActivity: number;
+  /** POST/DELETE requests still being answered: such a session is never evicted. */
+  inFlight: number;
+  /** Open GET (SSE) streams: they keep the session from going idle, not from the cap. */
+  openStreams: number;
+}
+
+export interface HttpTransportOptions {
+  /** Close a session after this long without any request or open GET stream. */
+  idleTimeoutMs?: number;
+  /** Hard cap on live sessions; the least recently used idle one is closed first. */
+  maxSessions?: number;
+}
+
 /**
  * Starts the Streamable HTTP transport: one McpServer per session (created via
  * `createServer`), guarded by static bearer tokens - one per client device. This MCP
  * stays a single-user tool - network exposure is expected to be a private Tailscale IP,
  * not the public internet - so the tokens are not identities, only revocation units.
+ *
+ * Sessions are bounded (idle timeout + max count). The SDK only ends a session on an
+ * explicit DELETE, and MetaMCP, crashed clients and restarted clients never send one:
+ * before these bounds every abandoned session kept its whole McpServer (~0.6 MiB) alive
+ * forever, which grew the process to 1.4 GiB over 88 days.
  */
-export function startHttpTransport(createServer: () => McpServer): Promise<Server> {
+export function startHttpTransport(createServer: () => McpServer, options: HttpTransportOptions = {}): Promise<Server> {
   if (CONFIG.httpAuthTokens.length === 0) {
     // Defensive only: CONFIG already refuses to build when transport=http without at
     // least one valid token, so this can't actually be reached.
     throw new Error("CLICKUP_MCP_AUTH_TOKEN is required for the http transport.");
   }
 
-  const transports = new Map<string, StreamableHTTPServerTransport>();
+  const idleTimeoutMs = options.idleTimeoutMs ?? CONFIG.httpSessionIdleTimeoutSeconds * 1000;
+  const maxSessions = options.maxSessions ?? CONFIG.httpMaxSessions;
+
+  // Map order is kept as least-recently-used first (touch() re-inserts), so eviction
+  // walks from the front.
+  const sessions = new Map<string, Session>();
+
+  const closeSession = (id: string, reason: string) => {
+    const session = sessions.get(id);
+    if (!session) {
+      return;
+    }
+    sessions.delete(id);
+    console.error(`Closing MCP session ${id} (${reason}); ${sessions.size} still open`);
+    // McpServer.close() closes the transport too, which drops the SDK's own references.
+    session.server.close().catch(() => {});
+  };
+
+  const touch = (id: string, session: Session) => {
+    session.lastActivity = Date.now();
+    sessions.delete(id);
+    sessions.set(id, session);
+  };
+
+  /** Ties a request to its session until the response is fully sent or aborted. */
+  const track = (session: Session, req: IncomingMessage, res: ServerResponse) => {
+    const isStream = req.method === "GET";
+    if (isStream) {
+      session.openStreams++;
+    } else {
+      session.inFlight++;
+    }
+    res.once("close", () => {
+      if (isStream) {
+        session.openStreams--;
+      } else {
+        session.inFlight--;
+      }
+      session.lastActivity = Date.now();
+    });
+  };
+
+  const enforceCap = () => {
+    // Least recently used first, and sessions without an open stream before those with
+    // one: a client holding its GET stream is demonstrably still connected, while a
+    // stream-less idle session is most likely abandoned. A session with a request in
+    // flight is never closed; if every session is busy the cap is briefly exceeded.
+    for (const evictStreaming of [false, true]) {
+      for (const [id, session] of sessions) {
+        if (sessions.size <= maxSessions) {
+          return;
+        }
+        if (session.inFlight === 0 && (evictStreaming || session.openStreams === 0)) {
+          closeSession(id, `over the ${maxSessions} session limit`);
+        }
+      }
+    }
+  };
+
+  // Only sessions without an open GET stream can go idle, so a client that vanished
+  // without closing its socket (crash, sleep, network change) would pin its session
+  // forever. TCP keepalive makes the kernel notice the dead peer and close the socket,
+  // which ends the stream and lets the idle timeout run.
+  const enableKeepAlive = (socket: Socket) => socket.setKeepAlive(true, 60_000);
+
+  const sweepIdle = () => {
+    const now = Date.now();
+    for (const [id, session] of sessions) {
+      if (session.inFlight === 0 && session.openStreams === 0 && now - session.lastActivity >= idleTimeoutMs) {
+        closeSession(id, "idle timeout");
+      }
+    }
+  };
+  const sweepTimer = setInterval(sweepIdle, Math.max(1000, Math.min(60_000, Math.floor(idleTimeoutMs / 2))));
+  // Must not keep the process alive on its own (tests, graceful shutdown).
+  sweepTimer.unref();
 
   const httpServer = createHttpServer(async (req, res) => {
     // Unauthenticated by design: container/orchestrator health probes and reverse-proxy
@@ -96,17 +200,20 @@ export function startHttpTransport(createServer: () => McpServer): Promise<Serve
       const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
       if (sessionId) {
-        const transport = transports.get(sessionId);
-        if (!transport) {
-          // 404, per the MCP spec, for an unknown/terminated session - clients (the TS SDK
-          // client, mcp-remote) only auto-reinitialize on 404, not 400. A container restart
-          // or redeploy wipes this in-memory session map, so this must stay transparent to
-          // the client rather than surface as a hard error.
-          sendJsonRpcError(res, 404, "Not Found: unknown or expired session id");
+        const session = sessions.get(sessionId);
+        if (!session) {
+          // 404 with the SDK's own "Session not found" (-32001), per the MCP spec, for an
+          // unknown, expired or evicted session. Clients only re-initialize on this:
+          // MetaMCP in particular treats a 404 as a lost session only when the error text
+          // contains "Session not found", and otherwise surfaces a hard tool error. A
+          // container restart wipes the session map too, so this must stay transparent.
+          sendJsonRpcError(res, 404, "Session not found", {}, -32001);
           return;
         }
+        touch(sessionId, session);
+        track(session, req, res);
         const body = req.method === "POST" ? await readJsonBody(req) : undefined;
-        await transport.handleRequest(req, res, body);
+        await session.transport.handleRequest(req, res, body);
         return;
       }
 
@@ -122,7 +229,8 @@ export function startHttpTransport(createServer: () => McpServer): Promise<Serve
         return;
       }
 
-      const transport = new StreamableHTTPServerTransport({
+      const mcpServer = createServer();
+      const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         // This server never sends unsolicited notifications, and (in SDK 1.15.1) a
         // POST-initiated SSE stream carries exactly one event before it ends anyway - so
@@ -131,18 +239,27 @@ export function startHttpTransport(createServer: () => McpServer): Promise<Serve
         // HTTP clients already advertise both Accept types and must handle either.
         enableJsonResponse: true,
         onsessioninitialized: (id) => {
-          transports.set(id, transport);
+          const session: Session = { transport, server: mcpServer, lastActivity: Date.now(), inFlight: 0, openStreams: 0 };
+          sessions.set(id, session);
+          track(session, req, res);
+          enforceCap();
         },
       });
       transport.onclose = () => {
-        if (transport.sessionId) {
-          transports.delete(transport.sessionId);
+        // Client DELETE, or our own close: either way the session must leave the map,
+        // otherwise its McpServer stays reachable forever.
+        if (transport.sessionId && sessions.get(transport.sessionId)?.transport === transport) {
+          sessions.delete(transport.sessionId);
         }
       };
 
-      const mcpServer = createServer();
       await mcpServer.connect(transport);
       await transport.handleRequest(req, res, body);
+      if (!transport.sessionId) {
+        // Initialize was rejected (bad protocol version, malformed params, ...): no
+        // session was created, so nothing else will ever close this server.
+        mcpServer.close().catch(() => {});
+      }
     } catch (error) {
       console.error("Error handling MCP HTTP request:", error instanceof Error ? error.message : error);
       if (!res.headersSent) {
@@ -151,16 +268,22 @@ export function startHttpTransport(createServer: () => McpServer): Promise<Serve
     }
   });
 
+  const closeAllSessions = (reason: string) => {
+    clearInterval(sweepTimer);
+    for (const id of [...sessions.keys()]) {
+      closeSession(id, reason);
+    }
+  };
+  httpServer.on("connection", enableKeepAlive);
+  httpServer.once("close", () => closeAllSessions("server closed"));
+
   const shutdown = () => {
     console.error("Shutting down ClickUp MCP HTTP transport...");
     httpServer.close();
     // close() only stops accepting new connections; idle keep-alive sockets stay open and
     // would otherwise hold SIGTERM until Docker's 10s SIGKILL on every redeploy/`down`.
     httpServer.closeIdleConnections();
-    transports.forEach((transport) => {
-      transport.close().catch(() => {});
-    });
-    transports.clear();
+    closeAllSessions("shutdown");
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
@@ -169,7 +292,10 @@ export function startHttpTransport(createServer: () => McpServer): Promise<Serve
     httpServer.once("error", reject);
     httpServer.listen(CONFIG.httpPort, CONFIG.httpBind, () => {
       httpServer.on("error", (error) => console.error("ClickUp MCP HTTP server error:", error));
-      console.error(`ClickUp MCP listening on http://${CONFIG.httpBind}:${CONFIG.httpPort}${MCP_PATH} (transport: http)`);
+      console.error(
+        `ClickUp MCP listening on http://${CONFIG.httpBind}:${CONFIG.httpPort}${MCP_PATH} (transport: http, ` +
+        `session idle timeout ${Math.round(idleTimeoutMs / 1000)}s, max ${maxSessions} sessions)`
+      );
       resolve(httpServer);
     });
   });

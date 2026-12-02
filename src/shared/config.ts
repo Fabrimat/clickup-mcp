@@ -181,4 +181,20 @@ export const CONFIG = {
   httpBind: readOptionalEnv("CLICKUP_MCP_BIND") || "127.0.0.1",
   // One per client device (CLICKUP_MCP_AUTH_TOKEN, _2, _3, ...); any of them authenticates.
   httpAuthTokens: readAuthTokens(mcpTransport),
+  // Streamable HTTP sessions are only ever ended by an explicit DELETE, which most
+  // clients (MetaMCP's pool, crashed or restarted clients) never send. Each session holds
+  // a whole McpServer (~0.6 MiB), so without these two bounds they pile up until the
+  // process runs out of memory. A session idle longer than the timeout is closed; the
+  // client gets 404 "Session not found". Sessions holding an open GET (SSE) stream, which
+  // SDK-based clients such as MetaMCP open right after initialize, never count as idle.
+  httpSessionIdleTimeoutSeconds: parseNumericEnv("CLICKUP_MCP_SESSION_IDLE_TIMEOUT_SECONDS", 1800, {
+    min: 1,
+    expectation: "Expected a positive number of seconds.",
+  }),
+  // Hard cap on live sessions; the least recently used one without an open stream is
+  // closed first to make room.
+  httpMaxSessions: parseNumericEnv("CLICKUP_MCP_MAX_SESSIONS", 64, {
+    min: 1,
+    expectation: "Expected a positive number of sessions.",
+  }),
 };
