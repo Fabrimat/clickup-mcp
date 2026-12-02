@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unbounded caches** - the resource-to-workspace route map now keeps at most 20,000 entries (oldest dropped first; a forgotten route costs one extra probe request), and space details expire after 60 seconds like every other cache. Space details used to be cached forever, failures included, so one transient error left a space unreadable until restart.
 
 ### Changed
+- **Docker image caps V8's young generation** - the container now runs `node --max-semi-space-size=1`. Under allocation bursts (building the task search index) V8 otherwise grows its young generation to 16 MiB+ per semi-space and keeps it: in the soak with a full 3000-tasks-per-workspace index the container peaked at ~82 MiB by default and stayed at 54-58 MiB with the cap.
 - **HTTP sessions share one tool registry** - the http transport registers every tool, prompt and resource once at startup and gives each session a lightweight server that reuses those handlers, instead of rebuilding all zod schemas per session. A live session now costs ~5 KiB instead of ~0.6 MiB, which also cuts allocation churn: the production image plateaus at ~95 MiB instead of ~217 MiB in the burst soak (1500 sessions in under a minute). Tools, parameters and responses are unchanged.
 
 ### Added

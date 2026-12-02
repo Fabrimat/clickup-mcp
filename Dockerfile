@@ -49,4 +49,10 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 # The official image's non-root "node" user already exists; no need to create one.
 USER node
 
-CMD ["node", "dist/index.js"]
+# --max-semi-space-size=1 caps V8's young generation at 1 MiB per semi-space. By default
+# V8 grows it to 16 MiB+ per semi-space under allocation bursts (building the task search
+# index from up to 3000 tasks per workspace) and keeps it, which alone pushed the
+# container from ~55 to ~82 MiB in the memory soak. With the cap it stayed at 54-58 MiB.
+# The cost is more frequent, cheaper scavenges, irrelevant at this request rate.
+# Kept in CMD rather than NODE_OPTIONS so an env_file setting NODE_OPTIONS cannot drop it.
+CMD ["node", "--max-semi-space-size=1", "dist/index.js"]
