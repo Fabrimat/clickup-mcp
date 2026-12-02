@@ -195,6 +195,10 @@ async function main() {
       const lines = execFileSync("docker", ["exec", containerName, "cat", "/tmp/mem.jsonl"]).toString().split("\n").filter(Boolean);
       const s = JSON.parse(lines[lines.length - 1]);
       s.procRss = dockerMemBytes();
+      // anon vs page cache, so a drift can be attributed.
+      const stat = execFileSync("docker", ["exec", containerName, "cat", "/sys/fs/cgroup/memory.stat"]).toString();
+      s.cgroupAnon = Number(stat.match(/^anon (\d+)/m)?.[1]);
+      s.cgroupFile = Number(stat.match(/^file (\d+)/m)?.[1]);
       s.sessions = done;
       return s;
     }
@@ -243,7 +247,8 @@ async function main() {
     const s = await sample(done);
     samples.push(s);
     const spaces = s.spaces ? " " + Object.entries(s.spaces).map(([k, v]) => `${k}=${mb(v)}`).join(" ") : "";
-    console.error(`sessions=${done} rss=${mb(s.procRss)}MiB heapUsed=${mb(s.heapUsed)}MiB heapTotal=${mb(s.heapTotal)}MiB external=${mb(s.external)}MiB errors=${errors}${spaces}`);
+    const cg = s.cgroupAnon !== undefined ? ` anon=${mb(s.cgroupAnon)}MiB file=${mb(s.cgroupFile)}MiB` : "";
+    console.error(`sessions=${done} rss=${mb(s.procRss)}MiB${cg} heapUsed=${mb(s.heapUsed)}MiB heapTotal=${mb(s.heapTotal)}MiB external=${mb(s.external)}MiB errors=${errors}${spaces}`);
   }
 
   let pingSummary;
