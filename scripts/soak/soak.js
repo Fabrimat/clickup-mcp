@@ -91,7 +91,7 @@ async function main() {
   const containerName = `clickup-soak-${process.pid}`;
   let server;
   if (DOCKER_IMAGE) {
-    const envArgs = Object.entries({ ...env, PATH: undefined, HOME: undefined, SOAK_MEM_FILE: "/tmp/mem.jsonl", NODE_OPTIONS: "-r /soak/preload-redirect.js" })
+    const envArgs = Object.entries({ ...env, PATH: undefined, HOME: undefined, SOAK_MEM_FILE: "/tmp/mem.jsonl", NODE_OPTIONS: `-r /soak/preload-redirect.js ${env.NODE_OPTIONS || ""}`.trim() })
       .filter(([, v]) => v !== undefined)
       .flatMap(([k, v]) => ["-e", `${k}=${v}`]);
     server = spawn("docker", ["run", "--rm", "--name", containerName, "--network", "host", "-v", `${__dirname}:/soak:ro`, ...envArgs, DOCKER_IMAGE], { stdio: ["ignore", "inherit", "pipe"] });

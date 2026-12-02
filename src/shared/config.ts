@@ -192,8 +192,9 @@ export const CONFIG = {
     expectation: "Expected a positive number of seconds.",
   }),
   // Hard cap on live sessions; the least recently used one without an open stream is
-  // closed first to make room.
-  httpMaxSessions: parseNumericEnv("CLICKUP_MCP_MAX_SESSIONS", 64, {
+  // closed first to make room. A session costs ~5 KiB since tools are registered once
+  // (session-server.ts), so the cap is generous enough never to close a live client.
+  httpMaxSessions: parseNumericEnv("CLICKUP_MCP_MAX_SESSIONS", 256, {
     min: 1,
     expectation: "Expected a positive number of sessions.",
   }),

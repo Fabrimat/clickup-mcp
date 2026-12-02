@@ -1,7 +1,7 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer as createHttpServer, IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { CONFIG } from "./config";
@@ -62,9 +62,15 @@ function isAuthorized(req: IncomingMessage): boolean {
   });
 }
 
+/** McpServer, or the lightweight per-session Server from session-server.ts. */
+export interface SessionServer {
+  connect(transport: Transport): Promise<void>;
+  close(): Promise<void>;
+}
+
 interface Session {
   transport: StreamableHTTPServerTransport;
-  server: McpServer;
+  server: SessionServer;
   lastActivity: number;
   /** POST/DELETE requests still being answered: such a session is never evicted. */
   inFlight: number;
@@ -80,17 +86,17 @@ export interface HttpTransportOptions {
 }
 
 /**
- * Starts the Streamable HTTP transport: one McpServer per session (created via
+ * Starts the Streamable HTTP transport: one server per session (created via
  * `createServer`), guarded by static bearer tokens - one per client device. This MCP
  * stays a single-user tool - network exposure is expected to be a private Tailscale IP,
  * not the public internet - so the tokens are not identities, only revocation units.
  *
  * Sessions are bounded (idle timeout + max count). The SDK only ends a session on an
  * explicit DELETE, and MetaMCP, crashed clients and restarted clients never send one:
- * before these bounds every abandoned session kept its whole McpServer (~0.6 MiB) alive
+ * before these bounds every abandoned session kept its own McpServer (~0.6 MiB) alive
  * forever, which grew the process to 1.4 GiB over 88 days.
  */
-export function startHttpTransport(createServer: () => McpServer, options: HttpTransportOptions = {}): Promise<Server> {
+export function startHttpTransport(createServer: () => SessionServer, options: HttpTransportOptions = {}): Promise<Server> {
   if (CONFIG.httpAuthTokens.length === 0) {
     // Defensive only: CONFIG already refuses to build when transport=http without at
     // least one valid token, so this can't actually be reached.
