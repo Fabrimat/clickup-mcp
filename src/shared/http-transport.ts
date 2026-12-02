@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer as createHttpServer, IncomingMessage, Server, ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
@@ -78,7 +79,7 @@ interface Session {
 }
 
 export interface HttpTransportOptions {
-  /** Close a session after this long without any request or open stream. */
+  /** Close a session after this long without any request or open GET stream. */
   idleTimeoutMs?: number;
   /** Hard cap on live sessions; the least recently used idle one is closed first. */
   maxSessions?: number;
@@ -145,15 +146,27 @@ export function startHttpTransport(createServer: () => SessionServer, options: H
   };
 
   const enforceCap = () => {
-    for (const [id, session] of sessions) {
-      if (sessions.size <= maxSessions) {
-        return;
-      }
-      if (session.inFlight === 0) {
-        closeSession(id, `over the ${maxSessions} session limit`);
+    // Least recently used first, and sessions without an open stream before those with
+    // one: a client holding its GET stream is demonstrably still connected, while a
+    // stream-less idle session is most likely abandoned. A session with a request in
+    // flight is never closed; if every session is busy the cap is briefly exceeded.
+    for (const evictStreaming of [false, true]) {
+      for (const [id, session] of sessions) {
+        if (sessions.size <= maxSessions) {
+          return;
+        }
+        if (session.inFlight === 0 && (evictStreaming || session.openStreams === 0)) {
+          closeSession(id, `over the ${maxSessions} session limit`);
+        }
       }
     }
   };
+
+  // Only sessions without an open GET stream can go idle, so a client that vanished
+  // without closing its socket (crash, sleep, network change) would pin its session
+  // forever. TCP keepalive makes the kernel notice the dead peer and close the socket,
+  // which ends the stream and lets the idle timeout run.
+  const enableKeepAlive = (socket: Socket) => socket.setKeepAlive(true, 60_000);
 
   const sweepIdle = () => {
     const now = Date.now();
@@ -267,6 +280,7 @@ export function startHttpTransport(createServer: () => SessionServer, options: H
       closeSession(id, reason);
     }
   };
+  httpServer.on("connection", enableKeepAlive);
   httpServer.once("close", () => closeAllSessions("server closed"));
 
   const shutdown = () => {
