@@ -85,6 +85,20 @@ export function getSpaceDetails(spaceId: string): Promise<any> {
     });
 
   spaceCache.set(spaceId, fetchPromise);
+  // Same TTL as every other cache here. Before, entries lived forever: stale space data,
+  // and one failed fetch (429, network blip) was cached for the life of the process,
+  // so resolveParentAccount could never learn that space's route again.
+  const eviction = setTimeout(() => {
+    if (spaceCache.get(spaceId) === fetchPromise) {
+      spaceCache.delete(spaceId);
+    }
+  }, GLOBAL_REFRESH_INTERVAL);
+  eviction.unref?.();
+  fetchPromise.catch(() => {
+    if (spaceCache.get(spaceId) === fetchPromise) {
+      spaceCache.delete(spaceId);
+    }
+  });
   return fetchPromise;
 }
 

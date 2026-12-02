@@ -209,3 +209,28 @@ test("cuFetch evaluates the url function per attempted account", async () => {
 
   await mockAgent.close();
 });
+
+// Regression: the route map grew with every resource id ever seen, for the life of the
+// process. It is now capped, dropping the oldest routes first.
+test("registerRoute keeps at most the configured number of routes, oldest dropped first", async () => {
+  const { registerRoute, getRoute, __setAccountsForTest, __setMaxRoutesForTest } = await importAccounts();
+  __setAccountsForTest(TWO_ACCOUNTS);
+  try {
+    __setMaxRoutesForTest(3);
+    registerRoute("task:a", TWO_ACCOUNTS[0]);
+    registerRoute("task:b", TWO_ACCOUNTS[1]);
+    registerRoute("task:c", TWO_ACCOUNTS[0]);
+    // Re-registering refreshes "a", so "b" is now the oldest.
+    registerRoute("task:a", TWO_ACCOUNTS[0]);
+    registerRoute("task:d", TWO_ACCOUNTS[1]);
+
+    assert.equal(__setMaxRoutesForTest(3), 3);
+    assert.equal(getRoute("task:b"), undefined);
+    assert.equal(getRoute("task:a")?.teamId, "team1");
+    assert.equal(getRoute("task:c")?.teamId, "team1");
+    assert.equal(getRoute("task:d")?.teamId, "team2");
+  } finally {
+    __setMaxRoutesForTest();
+    __setAccountsForTest(TWO_ACCOUNTS);
+  }
+});

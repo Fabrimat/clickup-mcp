@@ -115,7 +115,9 @@ async function main() {
   const toolCalls = [
     { name: "searchSpaces", arguments: {} },
     { name: "searchTasks", arguments: { terms: ["Synthetic task 7"] } },
-    { name: "getTaskById", arguments: { id: "am1t0001" } },
+    // A fresh task id per call, so per-resource state (the route map) grows the way it
+    // does over months of real use instead of hitting the same entry every time.
+    (n) => ({ name: "getTaskById", arguments: { id: `t${n.toString(36).padStart(7, "0")}` } }),
   ];
   async function oneSession(n) {
     const { res } = await rpc(undefined, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "soak", version: "1" } } });
@@ -125,7 +127,13 @@ async function main() {
     if (!process.argv.includes("--no-list")) await rpc(sid, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     if (PACE_MS) await new Promise((r) => setTimeout(r, PACE_MS));
     for (let i = 0; i < CALLS; i++) {
-      await rpc(sid, { jsonrpc: "2.0", id: 3 + i, method: "tools/call", params: toolCalls[(n + i) % toolCalls.length] });
+      const params = (() => { const c = toolCalls[(n + i) % toolCalls.length]; return typeof c === "function" ? c(n) : c; })();
+      const { text } = await rpc(sid, { jsonrpc: "2.0", id: 3 + i, method: "tools/call", params });
+      // A tool that errors skips the code paths (caches, indexes) the soak is meant to load.
+      const reply = JSON.parse(text);
+      if (reply.error || reply.result?.isError) {
+        throw new Error(`${params.name} failed: ${JSON.stringify(reply.error || reply.result.content).slice(0, 300)}`);
+      }
     }
     if (DELETE_RATIO > 0 && (n % Math.round(1 / DELETE_RATIO)) === 0) {
       await fetch(url, { method: "DELETE", headers: { ...baseHeaders, "mcp-session-id": sid } });
