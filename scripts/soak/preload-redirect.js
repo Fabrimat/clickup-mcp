@@ -19,7 +19,14 @@ if (out) {
   const sample = () => {
     if (typeof globalThis.gc === "function") globalThis.gc();
     const m = process.memoryUsage();
-    fs.appendFileSync(out, JSON.stringify({ t: Date.now(), rss: m.rss, heapUsed: m.heapUsed, heapTotal: m.heapTotal, external: m.external, arrayBuffers: m.arrayBuffers }) + "\n");
+    // Committed size per V8 heap space (new_space, old_space, code_space, ...), to see
+    // where RSS beyond heapUsed goes.
+    const spaces = {};
+    for (const space of require("node:v8").getHeapSpaceStatistics()) {
+      spaces[space.space_name.replace(/_space$/, "")] = space.physical_space_size;
+    }
+    const heap = require("node:v8").getHeapStatistics();
+    fs.appendFileSync(out, JSON.stringify({ t: Date.now(), rss: m.rss, heapUsed: m.heapUsed, heapTotal: m.heapTotal, external: m.external, arrayBuffers: m.arrayBuffers, mallocedMemory: heap.malloced_memory, peakMallocedMemory: heap.peak_malloced_memory, spaces }) + "\n");
   };
   // On demand (SIGUSR2) so the load generator can sample at exact cycle counts.
   process.on("SIGUSR2", sample);

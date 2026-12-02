@@ -6,6 +6,9 @@ const http = require("node:http");
 
 const TEAMS = (process.env.FAKE_TEAMS || "team1,team2").split(",");
 const TASKS_PER_TEAM = Number(process.env.FAKE_TASKS_PER_TEAM || 200);
+// Extra bytes of text per task (a synthetic task is ~1.3 KB of JSON; real ClickUp tasks
+// with custom fields and descriptions are usually several KB).
+const TASK_PAD_BYTES = Number(process.env.FAKE_TASK_PAD_BYTES || 0);
 
 function space(teamId, i) {
   return { id: `${teamId}-s${i}`, name: `Space ${i} of ${teamId}`, archived: false, private: false, statuses: [] };
@@ -30,7 +33,9 @@ function task(teamId, i) {
     space: { id: `${teamId}-s0` },
     team_id: teamId,
     url: `https://app.clickup.com/t/${id}`,
-    custom_fields: [],
+    custom_fields: TASK_PAD_BYTES
+      ? [{ id: "cf-pad", name: "Notes", type: "text", value: `${i} ${"x".repeat(TASK_PAD_BYTES)}` }]
+      : [],
     attachments: [],
   };
 }
@@ -43,9 +48,11 @@ function route(method, url) {
   if (p === "/api/v2/team") return { teams: TEAMS.map((id) => ({ id, name: id, members: [{ user: { id: 1, username: "fake-user", email: "fake@example.invalid" } }] })) };
   if ((m = p.match(/^\/api\/v2\/team\/([^/]+)\/space$/))) return { spaces: [0, 1, 2].map((i) => space(m[1], i)) };
   if ((m = p.match(/^\/api\/v2\/team\/([^/]+)\/task$/))) {
+    // 100 per page like ClickUp; the server stops at 30 pages (3000 tasks) per workspace.
     const page = Number(u.searchParams.get("page") || 0);
-    if (page > 0) return { tasks: [], last_page: true };
-    return { tasks: Array.from({ length: TASKS_PER_TEAM }, (_, i) => task(m[1], i)), last_page: true };
+    const from = page * 100;
+    const to = Math.min(TASKS_PER_TEAM, from + 100);
+    return { tasks: Array.from({ length: Math.max(0, to - from) }, (_, i) => task(m[1], from + i)), last_page: to >= TASKS_PER_TEAM };
   }
   if ((m = p.match(/^\/api\/v2\/space\/([^/]+)$/))) return space(m[1].split("-s")[0], 0);
   if ((m = p.match(/^\/api\/v2\/space\/([^/]+)\/(folder|list)$/))) return { folders: [], lists: [] };
