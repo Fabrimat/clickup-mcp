@@ -43,9 +43,11 @@ function route(method, url) {
   if (p === "/api/v2/team") return { teams: TEAMS.map((id) => ({ id, name: id, members: [{ user: { id: 1, username: "fake-user", email: "fake@example.invalid" } }] })) };
   if ((m = p.match(/^\/api\/v2\/team\/([^/]+)\/space$/))) return { spaces: [0, 1, 2].map((i) => space(m[1], i)) };
   if ((m = p.match(/^\/api\/v2\/team\/([^/]+)\/task$/))) {
+    // 100 per page like ClickUp; the server stops at 30 pages (3000 tasks) per workspace.
     const page = Number(u.searchParams.get("page") || 0);
-    if (page > 0) return { tasks: [], last_page: true };
-    return { tasks: Array.from({ length: TASKS_PER_TEAM }, (_, i) => task(m[1], i)), last_page: true };
+    const from = page * 100;
+    const to = Math.min(TASKS_PER_TEAM, from + 100);
+    return { tasks: Array.from({ length: Math.max(0, to - from) }, (_, i) => task(m[1], from + i)), last_page: to >= TASKS_PER_TEAM };
   }
   if ((m = p.match(/^\/api\/v2\/space\/([^/]+)$/))) return space(m[1].split("-s")[0], 0);
   if ((m = p.match(/^\/api\/v2\/space\/([^/]+)\/(folder|list)$/))) return { folders: [], lists: [] };
