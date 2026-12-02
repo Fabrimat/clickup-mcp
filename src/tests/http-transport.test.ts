@@ -246,3 +246,53 @@ test("http transport forgets a session the client deletes", async () => {
     httpServer.close();
   }
 });
+
+/** Opens the standalone GET (SSE) stream SDK clients keep for a whole session. */
+async function openStream(url: string, sessionId: string): Promise<AbortController> {
+  const controller = new AbortController();
+  const response = await fetch(url, {
+    method: "GET",
+    headers: { Authorization: authHeaders.Authorization, Accept: "text/event-stream", "mcp-session-id": sessionId, "mcp-protocol-version": "2025-03-26" },
+    signal: controller.signal,
+  });
+  assert.equal(response.status, 200);
+  // Keep reading in the background so the stream stays open until aborted.
+  response.body?.pipeTo(new WritableStream()).catch(() => {});
+  return controller;
+}
+
+test("http transport never times out a session that holds its GET stream", async () => {
+  const { httpServer, url } = await startTestServer({ idleTimeoutMs: 1000 });
+  try {
+    const streaming = await openSession(url);
+    const stream = await openStream(url, streaming);
+    await sleep(2500);
+    // Quiet for longer than the timeout, but still connected: must survive.
+    assert.equal(await ping(url, streaming), 200);
+
+    // Once the client goes away the stream closes and the idle clock starts.
+    stream.abort();
+    await sleep(2500);
+    assert.equal(await ping(url, streaming), 404);
+  } finally {
+    httpServer.close();
+  }
+});
+
+test("http transport evicts stream-less sessions before streaming ones over the cap", async () => {
+  const { httpServer, url } = await startTestServer({ maxSessions: 2 });
+  const streams: AbortController[] = [];
+  try {
+    const streaming = await openSession(url);
+    streams.push(await openStream(url, streaming));
+    const quiet = await openSession(url);
+    // "streaming" is now the least recently used, but it is connected.
+    const third = await openSession(url);
+    assert.equal(await ping(url, quiet), 404);
+    assert.equal(await ping(url, streaming), 200);
+    assert.equal(await ping(url, third), 200);
+  } finally {
+    streams.forEach((stream) => stream.abort());
+    httpServer.close();
+  }
+});

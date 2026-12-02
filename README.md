@@ -260,7 +260,7 @@ CLICKUP_MCP_AUTH_TOKEN=replace-with-output-of-openssl-rand-hex-32
 
 Generate the token with `openssl rand -hex 32`. `CLICKUP_MCP_BIND` is the VPS's own Tailscale IP (find it with `tailscale ip -4`).
 
-Sessions are bounded so a long-running server keeps a flat memory footprint: a session idle for `CLICKUP_MCP_SESSION_IDLE_TIMEOUT_SECONDS` (default `1800`) is closed, and at most `CLICKUP_MCP_MAX_SESSIONS` (default `32`) stay open, the least recently used idle one being closed first. A client using a closed session gets `404 Session not found` and re-initializes on its own (MCP SDK clients, mcp-remote and MetaMCP all do).
+Sessions are bounded so a long-running server keeps a flat memory footprint: a session with no request and no open GET (SSE) stream for `CLICKUP_MCP_SESSION_IDLE_TIMEOUT_SECONDS` (default `1800`) is closed, and at most `CLICKUP_MCP_MAX_SESSIONS` (default `64`) stay open, the least recently used one without an open stream being closed first. MCP SDK clients (MetaMCP, mcp-remote, Claude Code) keep a GET stream open for the whole session, so a connected client is not timed out however long it stays quiet. A request on a closed session gets `404` with the MCP SDK's `-32001 Session not found`, the signal clients use to start a new session.
 
 Run it with a minimal systemd unit, `/etc/systemd/system/clickup-mcp.service`:
 
