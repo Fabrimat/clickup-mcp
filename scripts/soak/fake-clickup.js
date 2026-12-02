@@ -49,7 +49,7 @@ function route(method, url) {
   }
   if ((m = p.match(/^\/api\/v2\/space\/([^/]+)$/))) return space(m[1].split("-s")[0], 0);
   if ((m = p.match(/^\/api\/v2\/space\/([^/]+)\/(folder|list)$/))) return { folders: [], lists: [] };
-  if ((m = p.match(/^\/api\/v2\/task\/([^/]+)$/))) return task(TEAMS[0], 1);
+  if ((m = p.match(/^\/api\/v2\/task\/([^/]+)$/))) return { ...task(TEAMS[0], 1), id: m[1] };
   if ((m = p.match(/^\/api\/v2\/task\/([^/]+)\/comment$/))) return { comments: [] };
   if ((m = p.match(/^\/api\/v2\/task\/([^/]+)\/time_in_status$/))) return {};
   if ((m = p.match(/^\/api\/v2\/team\/([^/]+)\/time_entries/))) return { data: [] };

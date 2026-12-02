@@ -59,8 +59,30 @@ export const ACCOUNTS: ClickUpAccount[] = parseAccounts(process.env);
  */
 const routes = new Map<string, ClickUpAccount>();
 
+/**
+ * Upper bound on remembered routes. Every task, list, doc, ... ever seen adds one, so on
+ * a server that runs for months the map would otherwise grow with the workspace history.
+ * A forgotten route only costs one extra probe request, so the oldest entries go first.
+ */
+const MAX_ROUTES = 20_000;
+let maxRoutes = MAX_ROUTES;
+
 export function registerRoute(key: string, account: ClickUpAccount): void {
+  // Re-insert so the map stays ordered oldest-first.
+  routes.delete(key);
   routes.set(key, account);
+  if (routes.size > maxRoutes) {
+    const oldest = routes.keys().next().value;
+    if (oldest !== undefined) {
+      routes.delete(oldest);
+    }
+  }
+}
+
+/** Test-only: shrink the route cap; returns the current number of routes. */
+export function __setMaxRoutesForTest(limit: number = MAX_ROUTES): number {
+  maxRoutes = limit;
+  return routes.size;
 }
 
 export function getRoute(key: string): ClickUpAccount | undefined {
