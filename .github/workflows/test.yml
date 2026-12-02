@@ -24,11 +24,12 @@ jobs:
         run: npm test
 
   memory-soak:
-    # Regression guard for the http transport memory leak: opens 1000 sessions and
+    # Regression guard for the http transport memory leak: opens 2000 sessions and
     # abandons them without DELETE (as MetaMCP and crashed clients do), then pings one
     # long-lived session 5000 times, all against a local fake ClickUp API (no network,
     # no secrets). Fails if the heap, measured after a forced GC, grows by more than
-    # 10 MiB after warmup. Before the fix it grew ~0.6 MiB per session.
+    # 3 MiB after warmup (normal: under 1 MiB). With sessions never closed it grows
+    # ~13 MiB even at the ~5 KiB a session costs now; before the fix, ~0.6 MiB each.
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -47,7 +48,7 @@ jobs:
         run: npm run build
 
       - name: Memory soak
-        run: npm run soak -- --sessions 1000 --sample-every 250 --pings 5000 --max-heap-growth-mb 10
+        run: npm run soak -- --sessions 2000 --sample-every 500 --pings 5000 --max-heap-growth-mb 3
 
   build-artifacts:
     runs-on: ubuntu-latest
