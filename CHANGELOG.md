@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+- **Memory leak in the HTTP transport** - every Streamable HTTP session kept its own McpServer (~0.6 MiB) until the client sent an explicit DELETE, which MetaMCP, crashed and restarted clients never do, so a long-running server grew without bound (1.4 GiB after 88 days). Sessions now close after `CLICKUP_MCP_SESSION_IDLE_TIMEOUT_SECONDS` of inactivity (default 1800) and at most `CLICKUP_MCP_MAX_SESSIONS` (default 32) stay open, evicting the least recently used idle one. Unknown or closed sessions now answer `404` with the SDK's `-32001 Session not found`, the text MetaMCP needs to re-initialize transparently instead of failing the tool call. `scripts/soak/soak.js` reproduces the leak against a fake ClickUp API.
+
 ### Added
 - **Custom fields read and write** — `getTaskById` now renders all custom fields in full detail (field IDs, types, available options, and fields with no value yet for reference when updating). `createTask` and `updateTask` both accept `custom_fields` to set custom field values inline. `searchTasks` accepts a `custom_fields` filter applied client-side to search results. Each custom field change on `updateTask` costs one API call, so unknown/ambiguous field names are rejected up front to avoid partial updates.
 - **Task checklists** — `createChecklist` creates a checklist on a task with optional pre-populated items; `updateChecklistItem` renames, checks/unchecks, reassigns, or deletes individual checklist items or whole checklists. `getTaskById` renders all checklists with their item states and assignees.
