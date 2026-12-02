@@ -6,6 +6,7 @@ import { CONFIG } from "./shared/config";
 import { ACCOUNTS, ClickUpAccount, disableAccount } from "./shared/accounts";
 import {getCurrentUser, getSpaceSearchIndex} from "./shared/utils";
 import { startHttpTransport } from "./shared/http-transport";
+import { createSessionServerFactory } from "./shared/session-server";
 
 // Import tool registration functions
 import { registerTaskToolsRead } from "./tools/task-tools";
@@ -226,9 +227,8 @@ async function initializeServer(): Promise<McpServer> {
 
 // Initialize server with enhanced documentation and export
 const serverPromise = initializeServer();
-// http mode never awaits serverPromise itself (it drives startupContextPromise
-// directly below), so without this it would be an unhandled rejection on top of the
-// startupContextPromise failure that is actually handled and logged there.
+// Not every import path awaits serverPromise (cli/tests only import it), so without
+// this a boot failure would also surface as an unhandled rejection.
 serverPromise.catch(() => {});
 
 // Export the server promise for CLI and main usage
@@ -240,10 +240,11 @@ export { serverPromise };
 const isCliMode = process.argv.some(arg => arg.includes('cli.ts') || arg.includes('cli.js'));
 if (require.main === module || !isCliMode) {
   if (CONFIG.transport === 'http') {
-    // One McpServer per session - the SDK's stateful streamable-HTTP pattern - built
-    // from the same startup context stdio would have used for its single server.
-    startupContextPromise
-      .then((startupContext) => startHttpTransport(() => createServer(startupContext)))
+    // One server per session - the SDK's stateful streamable-HTTP pattern - but the tools
+    // are registered once on a shared McpServer: registering them per session cost
+    // ~0.6 MiB of zod schemas each (see session-server.ts).
+    serverPromise
+      .then((template) => startHttpTransport(createSessionServerFactory(template)))
       .catch((error) => {
         console.error(error instanceof Error ? error.message : error);
         // Not process.exit(1): forcing an immediate exit while undici's fetch sockets
