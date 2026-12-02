@@ -8,7 +8,9 @@
 // Usage: npm run build && node scripts/soak/soak.js [--sessions 3000] [--sample-every 250]
 //        [--delete-ratio 0] [--calls 3] [--concurrency 4] [--pace-ms 0] [--no-list]
 //        [--env KEY=VALUE,KEY2=VALUE] [--max-heap-growth-mb N] [--max-rss-mb N]
-//        [--docker IMAGE]
+//        [--docker IMAGE] [--pings N]
+// --pings N adds a second phase: one long-lived session receiving N pings (one tool
+// call every 50), like MetaMCP's pooled session pinged every 60s for weeks.
 // Without --docker the server runs as a local node process (forced GC before each
 // sample, RSS from /proc). With --docker IMAGE it runs the production image instead
 // (host network, no forced GC) and "rss" is the container memory docker stats reports,
@@ -34,7 +36,8 @@ const MAX_HEAP_GROWTH_MB = arg("max-heap-growth-mb") ? Number(arg("max-heap-grow
 const MAX_RSS_MB = arg("max-rss-mb") ? Number(arg("max-rss-mb")) : undefined;
 const PACE_MS = Number(arg("pace-ms", 0));
 const DOCKER_IMAGE = arg("docker");
-const EXTRA_ENV = (arg("env", "") || "").split(",").filter(Boolean).map((kv) => kv.split("="));
+const PINGS = Number(arg("pings", 0));
+const EXTRA_ENV = (arg("env", "") || "").split(",").filter(Boolean).map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]);
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const TOKEN = "soak-test-token-not-a-secret-0001";
@@ -193,6 +196,33 @@ async function main() {
     console.error(`sessions=${done} rss=${mb(s.procRss)}MiB heapUsed=${mb(s.heapUsed)}MiB heapTotal=${mb(s.heapTotal)}MiB external=${mb(s.external)}MiB errors=${errors}`);
   }
 
+  let pingSummary;
+  if (PINGS > 0) {
+    const { res } = await rpc(undefined, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "soak-long", version: "1" } } });
+    const sid = res.headers.get("mcp-session-id");
+    await rpc(sid, { jsonrpc: "2.0", method: "notifications/initialized" });
+    const pingSamples = [await sample(SESSIONS)];
+    const every = Math.max(1, Math.floor(PINGS / 5));
+    for (let i = 1; i <= PINGS; i++) {
+      if (i % 50 === 0) {
+        await rpc(sid, { jsonrpc: "2.0", id: i, method: "tools/call", params: toolCalls[0] });
+      } else {
+        await rpc(sid, { jsonrpc: "2.0", id: i, method: "ping" });
+      }
+      if (i % every === 0) {
+        const s = await sample(SESSIONS);
+        pingSamples.push(s);
+        console.error(`pings=${i} rss=${mb(s.procRss)}MiB heapUsed=${mb(s.heapUsed)}MiB`);
+      }
+    }
+    pingSummary = {
+      pings: PINGS,
+      heapStartMiB: Number(mb(pingSamples[0].heapUsed)),
+      heapEndMiB: Number(mb(pingSamples[pingSamples.length - 1].heapUsed)),
+      rssEndMiB: Number(mb(pingSamples[pingSamples.length - 1].procRss)),
+    };
+  }
+
   const first = samples[0];
   const last = samples[samples.length - 1];
   // Growth is measured from the first post-warmup sample so one-time lazy init
@@ -213,6 +243,7 @@ async function main() {
     heapEndMiB: Number(mb(last.heapUsed)),
     heapGrowthAfterWarmupMiB: Number(mb(last.heapUsed - warm.heapUsed)),
     heapPerSessionKiB: Number(((last.heapUsed - warm.heapUsed) / Math.max(1, SESSIONS - (warm.sessions || 0)) / 1024).toFixed(2)),
+    ...(pingSummary ? { longSession: pingSummary } : {}),
   };
   console.log(JSON.stringify(summary, null, 2));
   if (DOCKER_IMAGE) {
@@ -226,6 +257,10 @@ async function main() {
   let failed = errors > 0;
   if (MAX_HEAP_GROWTH_MB !== undefined && summary.heapGrowthAfterWarmupMiB > MAX_HEAP_GROWTH_MB) {
     console.error(`FAIL: heap grew ${summary.heapGrowthAfterWarmupMiB} MiB after warmup (limit ${MAX_HEAP_GROWTH_MB})`);
+    failed = true;
+  }
+  if (MAX_HEAP_GROWTH_MB !== undefined && pingSummary && pingSummary.heapEndMiB - pingSummary.heapStartMiB > MAX_HEAP_GROWTH_MB) {
+    console.error(`FAIL: heap grew ${(pingSummary.heapEndMiB - pingSummary.heapStartMiB).toFixed(1)} MiB over ${PINGS} pings on one session`);
     failed = true;
   }
   if (MAX_RSS_MB !== undefined && summary.rssEndMiB > MAX_RSS_MB) {
